@@ -26,6 +26,7 @@ build_geom() {
     local bdir="$ENG/build-x870-$geom"
     echo "=== [1/2] Configure $geom (gfx1200, native CPU, shared engine) ==="
     cmake -S "$ENG" -B "$bdir" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$ROCM_PATH" -DCMAKE_HIP_COMPILER="$ROCM_PATH/lib/llvm/bin/clang++" -DCMAKE_HIP_ARCHITECTURES=gfx1200 -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_FLAGS="-O3 -march=native -mtune=native" -DCMAKE_C_FLAGS="-O3 -march=native -mtune=native" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath,$ROCM_PATH/lib" -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_SYCL=OFF -DSTRATA_GEOMETRY="$geom" -DSTRATA_AMD_COMMUNITY_TUNING=ON -DSTRATA_BUILD_SHARED_ENGINE=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_BUILD_CONVERSATION_TESTS=OFF -DSTRATA_BUILD_HY4=OFF -DSTRATA_BUILD_LING32=OFF -DSTRATA_BUILD_INKLING=OFF -DSTRATA_BUILD_INKLING2=OFF -DSTRATA_BUILD_SPLIT=OFF
+        -DCMAKE_HIP_FLAGS="--rocm-path=$ROCM_PATH -isystem $ROCM_PATH/include" \
     echo "=== [2/2] Build libstrata.so ($geom) ==="
     cmake --build "$bdir" --target strata -j "$JOBS"
     ls -lh "$bdir/libstrata.so"
