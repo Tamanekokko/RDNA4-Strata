@@ -3824,7 +3824,9 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
 // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
 static bool g_deterministic = false;
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(STRATA_EMBEDDED_SHARED_MAIN)
+extern "C" __attribute__((visibility("default"))) int strata_engine_main(int argc, char** argv) {
+#elif defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
 int main(int argc, char** argv) {
