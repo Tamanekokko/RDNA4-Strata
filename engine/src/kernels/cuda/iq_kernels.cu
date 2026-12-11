@@ -3310,7 +3310,8 @@ template<int TD, int R>
 __global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB * 2) expdec_down_kernel(
 #else
 __global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(
-#endifconst unsigned long long* __restrict__ grp_ptr,
+#endif
+const unsigned long long* __restrict__ grp_ptr,
                                                                               const int32_t* __restrict__ grp_start,
                                                                               const int32_t* __restrict__ n_groups,
                                                                               const int32_t* __restrict__ ent_dst,

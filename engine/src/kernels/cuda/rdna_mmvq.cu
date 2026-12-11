@@ -1345,7 +1345,6 @@ static void rdna_q80_gdn_shard0_launch(const uint8_t* wb, const Q81* x, float* y
     }
 }
 
-}  // namespace
 
 bool rdna_gdn_shard0_mmvq(int type, int mode, const void* w, const void* xq, float* y,
                           int n_in, int n_out, int chunk_sz, int ncols, void* stream) {
