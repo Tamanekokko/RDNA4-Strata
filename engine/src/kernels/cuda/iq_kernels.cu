@@ -4755,6 +4755,358 @@ __device__ __forceinline__ int iq_dot4_s8(int w, int a, int acc) {
 #else
     return __builtin_amdgcn_sdot4(w, a, acc, false);
 #endif
+}
+__device__ __forceinline__ float iq_wsum32(float v) {
+#define IQ_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += IQ_DPP6(v, 0x161);
+    v += IQ_DPP6(v, 0x162);
+    v += IQ_DPP6(v, 0x164);
+    v += IQ_DPP6(v, 0x168);
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#undef IQ_DPP6
+    return v;
+}
+
+__global__ void __launch_bounds__(256) rdna_q80_moe_gu_r2_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq,
+    NativeExpertLayout L,
+    float* __restrict__ gate,
+    float* __restrict__ up) {
+    const int ng = *n_groups;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
+    const int n_out = (int) (2 * L.n_ff);
+    if (row0 >= n_out) return;
+    const bool has1 = (row0 + 1) < n_out;
+    const int row1 = has1 ? (row0 + 1) : row0;
+    const bool up0 = row0 >= (int) L.n_ff;
+    const bool up1 = row1 >= (int) L.n_ff;
+    const int rr0 = up0 ? (row0 - (int) L.n_ff) : row0;
+    const int rr1 = up1 ? (row1 - (int) L.n_ff) : row1;
+    const size_t off0 = (up0 ? L.up_off : 0) + (size_t) rr0 * L.gu_row;
+    const size_t off1 = (up1 ? L.up_off : 0) + (size_t) rr1 * L.gu_row;
+    const int nb = (int) (L.n_embd / 32);
+    const int nsb = (int) (L.n_embd / 256);
+    const int j = lane >> 2;
+    const int q_off = (lane & 3) * 8;
+    float* dst0_base = up0 ? up : gate;
+    float* dst1_base = up1 ? up : gate;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        const int n = e1 - e0;
+        if (n <= 0) continue;
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const uint8_t* wr0 = blob + off0;
+        const uint8_t* wr1 = blob + off1;
+
+        if (n == 1) {
+            const block_q8_1* x0 = xq + (size_t) ent_tok[e0] * nb;
+            float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll 4
+            for (int sb = 0; sb < nsb; ++sb) {
+                const int bi = sb * 8 + j;
+                const uint8_t* b0 = wr0 + (size_t) bi * 34;
+                const uint8_t* b1 = wr1 + (size_t) bi * 34;
+                const uint2 w0 = iq_ld64u(b0 + 2 + q_off);
+                const uint2 w1 = iq_ld64u(b1 + 2 + q_off);
+                const float d0 = iq_ld_f16(b0);
+                const float d1 = iq_ld_f16(b1);
+                const block_q8_1* xb = x0 + bi;
+                const uint2 qv = iq_ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + q_off);
+                const float dx = __low2float(xb->ds);
+                int s0 = iq_dot4_s8((int) w0.x, (int) qv.x, 0);
+                s0 = iq_dot4_s8((int) w0.y, (int) qv.y, s0);
+                int s1 = iq_dot4_s8((int) w1.x, (int) qv.x, 0);
+                s1 = iq_dot4_s8((int) w1.y, (int) qv.y, s1);
+                a0 = fmaf(d0 * dx, (float) s0, a0);
+                a1 = fmaf(d1 * dx, (float) s1, a1);
+            }
+            const float v0 = iq_wsum32(a0);
+            const float v1 = iq_wsum32(a1);
+            if (lane == 0) {
+                dst0_base[(size_t) e0 * L.n_ff + rr0] = v0;
+                if (has1) dst1_base[(size_t) e0 * L.n_ff + rr1] = v1;
+            }
+        } else if (n == 2) {
+            const block_q8_1* x0 = xq + (size_t) ent_tok[e0] * nb;
+            const block_q8_1* x1 = xq + (size_t) ent_tok[e0 + 1] * nb;
+            float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+#pragma unroll 4
+            for (int sb = 0; sb < nsb; ++sb) {
+                const int bi = sb * 8 + j;
+                const uint8_t* b0 = wr0 + (size_t) bi * 34;
+                const uint8_t* b1 = wr1 + (size_t) bi * 34;
+                const uint2 w0 = iq_ld64u(b0 + 2 + q_off);
+                const uint2 w1 = iq_ld64u(b1 + 2 + q_off);
+                const float d0 = iq_ld_f16(b0);
+                const float d1 = iq_ld_f16(b1);
+                {
+                    const block_q8_1* xb = x0 + bi;
+                    const uint2 qv = iq_ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + q_off);
+                    const float dx = __low2float(xb->ds);
+                    int s0 = iq_dot4_s8((int) w0.x, (int) qv.x, 0);
+                    s0 = iq_dot4_s8((int) w0.y, (int) qv.y, s0);
+                    int s1 = iq_dot4_s8((int) w1.x, (int) qv.x, 0);
+                    s1 = iq_dot4_s8((int) w1.y, (int) qv.y, s1);
+                    a00 = fmaf(d0 * dx, (float) s0, a00);
+                    a10 = fmaf(d1 * dx, (float) s1, a10);
+                }
+                {
+                    const block_q8_1* xb = x1 + bi;
+                    const uint2 qv = iq_ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + q_off);
+                    const float dx = __low2float(xb->ds);
+                    int s0 = iq_dot4_s8((int) w0.x, (int) qv.x, 0);
+                    s0 = iq_dot4_s8((int) w0.y, (int) qv.y, s0);
+                    int s1 = iq_dot4_s8((int) w1.x, (int) qv.x, 0);
+                    s1 = iq_dot4_s8((int) w1.y, (int) qv.y, s1);
+                    a01 = fmaf(d0 * dx, (float) s0, a01);
+                    a11 = fmaf(d1 * dx, (float) s1, a11);
+                }
+            }
+            const float v00 = iq_wsum32(a00), v10 = iq_wsum32(a10);
+            const float v01 = iq_wsum32(a01), v11 = iq_wsum32(a11);
+            if (lane == 0) {
+                dst0_base[(size_t) e0 * L.n_ff + rr0] = v00;
+                dst0_base[(size_t) (e0 + 1) * L.n_ff + rr0] = v01;
+                if (has1) {
+                    dst1_base[(size_t) e0 * L.n_ff + rr1] = v10;
+                    dst1_base[(size_t) (e0 + 1) * L.n_ff + rr1] = v11;
+                }
+            }
+        } else {
+            for (int e = e0; e < e1; e += 4) {
+                const int m = min(4, e1 - e);
+                const block_q8_1* xs[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) xs[c] = xq + (size_t) ent_tok[e + min(c, m - 1)] * nb;
+                float a0[4] = {0.f, 0.f, 0.f, 0.f};
+                float a1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+                for (int sb = 0; sb < nsb; ++sb) {
+                    const int bi = sb * 8 + j;
+                    const uint8_t* b0 = wr0 + (size_t) bi * 34;
+                    const uint8_t* b1 = wr1 + (size_t) bi * 34;
+                    const uint2 w0 = iq_ld64u(b0 + 2 + q_off);
+                    const uint2 w1 = iq_ld64u(b1 + 2 + q_off);
+                    const float d0 = iq_ld_f16(b0);
+                    const float d1 = iq_ld_f16(b1);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (c < m) {
+                            const block_q8_1* xb = xs[c] + bi;
+                            const uint2 qv = iq_ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + q_off);
+                            const float dx = __low2float(xb->ds);
+                            int s0 = iq_dot4_s8((int) w0.x, (int) qv.x, 0);
+                            s0 = iq_dot4_s8((int) w0.y, (int) qv.y, s0);
+                            int s1 = iq_dot4_s8((int) w1.x, (int) qv.x, 0);
+                            s1 = iq_dot4_s8((int) w1.y, (int) qv.y, s1);
+                            a0[c] = fmaf(d0 * dx, (float) s0, a0[c]);
+                            a1[c] = fmaf(d1 * dx, (float) s1, a1[c]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (c < m) {
+                        const float v0 = iq_wsum32(a0[c]);
+                        const float v1 = iq_wsum32(a1[c]);
+                        if (lane == 0) {
+                            dst0_base[(size_t) (e + c) * L.n_ff + rr0] = v0;
+                            if (has1) dst1_base[(size_t) (e + c) * L.n_ff + rr1] = v1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int RPW>
+__global__ void __launch_bounds__(256) rdna_q80_moe_down_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq,
+    NativeExpertLayout L,
+    float* __restrict__ out) {
+    const int ng = *n_groups;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RPW;
+    if (row0 >= (int) L.n_embd) return;
+    const int nb = (int) (L.n_ff / 32);
+    const int nsb = (int) (L.n_ff / 256);
+    const int j = lane >> 2;
+    const int q_off = (lane & 3) * 8;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        const int n = e1 - e0;
+        if (n <= 0) continue;
+        const uint8_t* base = (const uint8_t*) grp_ptr[g] + L.down_off;
+        const uint8_t* wr[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int rr = (row0 + r < (int) L.n_embd) ? (row0 + r) : row0;
+            wr[r] = base + (size_t) rr * L.d_row;
+        }
+
+        if (n == 1) {
+            const block_q8_1* h0 = hq + (size_t) e0 * nb;
+            float a[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) a[r] = 0.0f;
+#pragma unroll
+            for (int sb = 0; sb < nsb; ++sb) {
+                const int bi = sb * 8 + j;
+                const block_q8_1* hb = h0 + bi;
+                const uint2 qv = iq_ld64u(reinterpret_cast<const uint8_t*>(hb->qs) + q_off);
+                const float dx = __low2float(hb->ds);
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const uint8_t* b = wr[r] + (size_t) bi * 34;
+                    const uint2 wv = iq_ld64u(b + 2 + q_off);
+                    const float dw = iq_ld_f16(b);
+                    int s0 = iq_dot4_s8((int) wv.x, (int) qv.x, 0);
+                    s0 = iq_dot4_s8((int) wv.y, (int) qv.y, s0);
+                    a[r] = fmaf(dw * dx, (float) s0, a[r]);
+                }
+            }
+            const int dst = ent_dst[e0];
+            if constexpr (RPW == 4) {
+                const float v0 = iq_wsum32(a[0]);
+                const float v1 = iq_wsum32(a[1]);
+                const float v2 = iq_wsum32(a[2]);
+                const float v3 = iq_wsum32(a[3]);
+                if (lane == 0) {
+                    *reinterpret_cast<float4*>(out + (size_t) dst * L.n_embd + row0) = make_float4(v0, v1, v2, v3);
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const float v = iq_wsum32(a[r]);
+                    if (lane == 0 && row0 + r < (int) L.n_embd) out[(size_t) dst * L.n_embd + row0 + r] = v;
+                }
+            }
+        } else if (n == 2) {
+            const block_q8_1* h0 = hq + (size_t) e0 * nb;
+            const block_q8_1* h1 = hq + (size_t) (e0 + 1) * nb;
+            float a0[RPW], a1[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
+#pragma unroll
+            for (int sb = 0; sb < nsb; ++sb) {
+                const int bi = sb * 8 + j;
+                const block_q8_1* hb0 = h0 + bi;
+                const block_q8_1* hb1 = h1 + bi;
+                const uint2 qv0 = iq_ld64u(reinterpret_cast<const uint8_t*>(hb0->qs) + q_off);
+                const float dx0 = __low2float(hb0->ds);
+                const uint2 qv1 = iq_ld64u(reinterpret_cast<const uint8_t*>(hb1->qs) + q_off);
+                const float dx1 = __low2float(hb1->ds);
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const uint8_t* b = wr[r] + (size_t) bi * 34;
+                    const uint2 wv = iq_ld64u(b + 2 + q_off);
+                    const float dw = iq_ld_f16(b);
+                    int s0 = iq_dot4_s8((int) wv.x, (int) qv0.x, 0);
+                    s0 = iq_dot4_s8((int) wv.y, (int) qv0.y, s0);
+                    int s1 = iq_dot4_s8((int) wv.x, (int) qv1.x, 0);
+                    s1 = iq_dot4_s8((int) wv.y, (int) qv1.y, s1);
+                    a0[r] = fmaf(dw * dx0, (float) s0, a0[r]);
+                    a1[r] = fmaf(dw * dx1, (float) s1, a1[r]);
+                }
+            }
+            const int dst0 = ent_dst[e0], dst1 = ent_dst[e0 + 1];
+            if constexpr (RPW == 4) {
+                const float v00 = iq_wsum32(a0[0]), v10 = iq_wsum32(a1[0]);
+                const float v01 = iq_wsum32(a0[1]), v11 = iq_wsum32(a1[1]);
+                const float v02 = iq_wsum32(a0[2]), v12 = iq_wsum32(a1[2]);
+                const float v03 = iq_wsum32(a0[3]), v13 = iq_wsum32(a1[3]);
+                if (lane == 0) {
+                    *reinterpret_cast<float4*>(out + (size_t) dst0 * L.n_embd + row0) = make_float4(v00, v01, v02, v03);
+                    *reinterpret_cast<float4*>(out + (size_t) dst1 * L.n_embd + row0) = make_float4(v10, v11, v12, v13);
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const float v0 = iq_wsum32(a0[r]);
+                    const float v1 = iq_wsum32(a1[r]);
+                    if (lane == 0 && row0 + r < (int) L.n_embd) {
+                        out[(size_t) dst0 * L.n_embd + row0 + r] = v0;
+                        out[(size_t) dst1 * L.n_embd + row0 + r] = v1;
+                    }
+                }
+            }
+        } else {
+            for (int e = e0; e < e1; e += 4) {
+                const int m = min(4, e1 - e);
+                float a[RPW][4];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) a[r][c] = 0.0f;
+#pragma unroll
+                for (int sb = 0; sb < nsb; ++sb) {
+                    const int bi = sb * 8 + j;
+                    uint2 qv[4];
+                    float dx[4];
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const block_q8_1* hb = hq + (size_t) (e + min(c, m - 1)) * nb + bi;
+                        qv[c] = iq_ld64u(reinterpret_cast<const uint8_t*>(hb->qs) + q_off);
+                        dx[c] = __low2float(hb->ds);
+                    }
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        const uint8_t* b = wr[r] + (size_t) bi * 34;
+                        const uint2 wv = iq_ld64u(b + 2 + q_off);
+                        const float dw = iq_ld_f16(b);
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            if (c < m) {
+                                int s0 = iq_dot4_s8((int) wv.x, (int) qv[c].x, 0);
+                                s0 = iq_dot4_s8((int) wv.y, (int) qv[c].y, s0);
+                                a[r][c] = fmaf(dw * dx[c], (float) s0, a[r][c]);
+                            }
+                        }
+                    }
+                }
+                if constexpr (RPW == 4) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (c < m) {
+                            const float v0 = iq_wsum32(a[0][c]);
+                            const float v1 = iq_wsum32(a[1][c]);
+                            const float v2 = iq_wsum32(a[2][c]);
+                            const float v3 = iq_wsum32(a[3][c]);
+                            if (lane == 0) {
+                                *reinterpret_cast<float4*>(out + (size_t) ent_dst[e + c] * L.n_embd + row0) = make_float4(v0, v1, v2, v3);
+                            }
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            if (c < m) {
+                                const float v = iq_wsum32(a[r][c]);
+                                if (lane == 0 && row0 + r < (int) L.n_embd)
+                                    out[(size_t) ent_dst[e + c] * L.n_embd + row0 + r] = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
 
 template<int TG, int TD, bool LX, int RG, int RD, bool TS>
 void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
