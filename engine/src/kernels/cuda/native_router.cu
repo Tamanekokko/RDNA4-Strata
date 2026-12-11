@@ -152,12 +152,12 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
 // (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
 // for the other shapes.
 template <int NE, int K>
-__launch_bounds__(256, 1)
+__launch_bounds__(32, 1)
 __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                            int n_tok) {
     static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
     constexpr int V = NE / 32;
-    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    const int tk = (int) blockIdx.x;
     if (tk >= n_tok) return;
     logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
     const int lane = threadIdx.x;
@@ -298,7 +298,7 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+    route_topk<256, 8><<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

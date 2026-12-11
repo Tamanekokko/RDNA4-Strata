@@ -1456,7 +1456,18 @@ template<> struct Split<20> {   // IQ4_NL
 };
 template<> inline constexpr bool kSplit<23> = true;
 template<> struct Split<23> {   // IQ4_XS
-    struct W { int2 v[4]; int ls; float dw; };
+    struct W { int2 v[4]; int ls; float dw;     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = ggml_cuda_dp4a(r.v[j].x, u[j + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[j].y, u[j + 4], sumi);
+        }
+        sumi *= r.ls - 32;
+        const float d = r.dw * d8;
+        return d * sumi;
+    }
+};
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
@@ -3009,6 +3020,8 @@ template<> struct EdGrid<18> { static constexpr int words = 512;
         for (int i = tid; i < 256; i += 256) s[i] = iq3xxs_grid[i];
         stage_iq3xxs_masks(s, tid, 256);
     } };
+template<> struct EdGrid<23> { static constexpr int words = 1;
+    __device__ static void copy(uint32_t*, int) {} };
 template<> struct EdGrid<21> { static constexpr int words = 1024;
     __device__ static void copy(uint32_t* s, int tid) {
         for (int i = tid; i < 512; i += 256) s[i] = iq3s_grid[i];
@@ -3293,7 +3306,11 @@ __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4
 // down (IQ4_NL: 32 sub-warps of 8 lanes; Q2_0: 16 of 16), R rows per lane, `rb` rows per block (a multiple of the
 // rows per pass; n_embd too).  The entries' h rows are contiguous in hq (entry e at e * ED_HB).
 template<int TD, int R>
-__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB * 2) expdec_down_kernel(
+#else
+__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(
+#endifconst unsigned long long* __restrict__ grp_ptr,
                                                                               const int32_t* __restrict__ grp_start,
                                                                               const int32_t* __restrict__ n_groups,
                                                                               const int32_t* __restrict__ ent_dst,
@@ -4492,6 +4509,40 @@ __global__ void s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const flo
     y[ib].qs[iqs] = q;
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);   // #606: clamped scale/sum (the S26 path bypassed the finite helper)
 }
+// Dynamic-range SwiGLU + Q8_1 quantization (skips unused cap entries and drops unused f32 h write)
+__global__ void s26_swiglu_q8_1_dyn_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                           block_q8_1* __restrict__ y,
+                                           const int32_t* __restrict__ grp_start,
+                                           const int32_t* __restrict__ n_groups,
+                                           long long n_ff) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int ng = *n_groups;
+    if (ng <= 0) return;
+    const long long lo = (long long) grp_start[0] * n_ff;
+    const long long hi = (long long) grp_start[ng] * n_ff;
+    const long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hi) return;
+    const float g = gate[i];
+#if defined(__HIPCC__)
+    const float xi = (g / (1.0f + __expf(-g))) * up[i];
+#else
+    const float xi = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+#endif
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
+}
+
 template<bool LT, bool LX, int RG, int RD, bool SL = false, bool FQ = false, bool TS = false, int BD = 0>
 void s26_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
@@ -4686,6 +4737,24 @@ __global__ void __launch_bounds__(256) s27_down_kernel(const unsigned long long*
                 if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
     }
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+__device__ __forceinline__ uint2 iq_ld64u(const uint8_t* p) {
+    uint2 v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+__device__ __forceinline__ float iq_ld_f16(const uint8_t* p) {
+    uint16_t h;
+    __builtin_memcpy(&h, p, 2);
+    return __half2float(__ushort_as_half(h));
+}
+__device__ __forceinline__ int iq_dot4_s8(int w, int a, int acc) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, w, true, a, acc, false);
+#else
+    return __builtin_amdgcn_sdot4(w, a, acc, false);
+#endif
 
 template<int TG, int TD, bool LX, int RG, int RD, bool TS>
 void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
@@ -7833,6 +7902,67 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }();
     // Qwen3.6-35B-A3B / Qwen4-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): under STRATA_HALO_Q4=1 fast mode,
     // prefer 2-kernel fused EXP_MODE=8 + sub16 down over 3-kernel v2k unless STRATA_EXPERT_V2K=1 was set explicitly.
+    // Qwen4-35B-A3B Q8_0 (n_embd 2048, n_ff 512, Q8_0 gate/up + Q8_0 down): S27 LDS-staged 4 rows/warp + fused SwiGLU/q8_1
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    {
+        static const int rdna_q8_moe = [] {
+            const char* v = std::getenv("STRATA_RDNA_Q80_MOE");
+            return v != nullptr && v[0] != 0 ? std::atoi(v) : 2;
+        }();
+        static const int rdna_q8_gy_cap = [] {
+            const char* v = std::getenv("STRATA_RDNA_Q80_GY");
+            return v != nullptr && v[0] != 0 ? std::atoi(v) : 16;
+        }();
+        static const bool rdna_q8_dyn_swiglu = [] {
+            const char* v = std::getenv("STRATA_RDNA_Q80_DYN_SWIGLU");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (rdna_q8_moe > 0 && !nib_layout(L) && L.had_block == 0 &&
+            L.gu_type == 8 && L.d_type == 8 && L.n_embd % 256 == 0 && L.n_ff % 256 == 0) {
+            const int64_t gy_raw = (grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups;
+            const int64_t gy = (rdna_q8_gy_cap > 0 && gy_raw > rdna_q8_gy_cap) ? (int64_t) rdna_q8_gy_cap : gy_raw;
+            const long long nh = (long long) cap_entries * L.n_ff;
+            const dim3 ggu((unsigned) ((2 * L.n_ff + 15) / 16), (unsigned) gy);
+            rdna_q80_moe_gu_r2_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            if (rdna_q8_dyn_swiglu) {
+                s26_swiglu_q8_1_dyn_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
+                    gate, up, hq, grp_start, n_groups, L.n_ff);
+            } else {
+                s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
+            }
+            if (rdna_q8_moe == 2) {
+                const dim3 gd((unsigned) ((L.n_embd + 31) / 32), (unsigned) gy);
+                rdna_q80_moe_down_kernel<4><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else {
+                const dim3 gd((unsigned) ((L.n_embd + 15) / 16), (unsigned) gy);
+                rdna_q80_moe_down_kernel<2><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            }
+            check("native_expert_grouped (rdna_q80_moe)");
+            return;
+        }
+    }
+#endif
+    if (v2k && L.gu_type == 8 && L.d_type == 8 && L.n_embd == 2048 && L.n_ff == 512) {
+        static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+        static const bool q8_v2k_down = [] {
+            const char* v = std::getenv("STRATA_Q8_V2K_DOWN");
+            return v == nullptr || v[0] != '0';
+        }();
+        const long long nh = (long long) cap_entries * L.n_ff;
+        if (q8_v2k_down) {
+            s27_launch_ts<8, 8>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h,
+                                hq, out, nh);
+        } else {
+            const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), (unsigned) cap_groups);
+            if (ts) s27_gu_kernel<8, true, 4, true><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else s27_gu_kernel<8, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
+            const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
+            launch_down<8>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        }
+        check("native_expert_grouped (v2k q8_0)");
+        return;
+    }
     const bool halo_skip_v2k = strata::core::halo_q4_fast() && std::getenv("STRATA_EXPERT_V2K") == nullptr;
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13 && !halo_skip_v2k;
     if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&

@@ -2126,6 +2126,8 @@ constexpr bool nw_capped(int wt) {
     return true;
 #elif defined(__gfx1151__) && (__clang_major__ == 23 || (__clang_major__ >= 24 && !defined(STRATA_W_NOCAP24)))
     return wt != T_IQ2_XS && wt != T_Q8_0;
+#elif (defined(__gfx1200__) || defined(__gfx1201__)) && __clang_major__ >= 24
+    return wt == T_IQ2_S;
 #else
     (void) wt;
     return false;
@@ -3530,7 +3532,7 @@ static int occ_blocks(bool w12, int type, bool gu) {
     // 3 blocks per WGP, measured on gfx1201 (R9700, hip_prefill_fused_iq, one layer, 8,192 tokens x top 10 over 512 experts): Q4_K / Q5_1 16.57 ms
     // on the default launch, 15.96 at 4 blocks, 15.54 at 3, 16.52 at 2; Q5_K / Q5_1 17.25 / 16.69 / 16.20 / 17.18; parity and outputs unchanged.
     if (type == T_Q4_K || type == T_Q5_K || type == T_Q5_1) return 3;
-    return gu && (type == T_IQ2_S || type == T_IQ2_XS) ? 3 : 4;
+    return gu && (type == T_IQ2_XS || (!w12 && type == T_IQ2_S)) ? 3 : (w12 ? 8 : 4);
 }
 #endif
 const DevInfo& dev_info() {

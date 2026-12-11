@@ -521,6 +521,16 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     row_of_.clear();
     const int64_t n = n_tok * k;
     if (n > CAP) { err = "peer experts: window too large"; return false; }
+    static const int zc_mode = [] {
+        const char* v = std::getenv("STRATA_PEER_ZC");
+        return v != nullptr && v[0] != 0 ? std::atoi(v) : 2;
+    }();
+    static const bool direct_signal_env_pre = [] {
+        const char* e = std::getenv("STRATA_PEER_DIRECT_SIGNAL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    const auto& lay_pre = strata::kernels::cpu::expert_layout();
+    const bool zc_out = (zc_mode & 2) != 0 && direct && !direct_signal_env_pre && lay_pre.native && (((uintptr_t) out & 15) == 0);
     Meta& m = *(Meta*) h_meta_;
     int groups = 0, rows = 0;
     // distinct experts in routing order; each one's entries become compact rows
@@ -536,7 +546,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         m.start[groups] = rows;
         for (int64_t j = i; j < n; ++j)
             if (kind[j] == 2 && ids[j] == ids[i]) {
-                m.dst[rows] = rows;
+                m.dst[rows] = zc_out ? (int32_t) j : rows;
                 m.tok[rows] = (int32_t) (j / k);
                 m.out_row[rows] = (int32_t) j;
                 row_of_.push_back((int32_t) j);
@@ -588,7 +598,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
-                                               d_scratch_, d_out_, s);
+                                               d_scratch_, zc_out ? out : d_out_, s);
     } else {
         err = "peer experts: only native packs are supported";
         return false;
@@ -599,6 +609,11 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         return e != nullptr && std::atoi(e) != 0;
     }();
     uint32_t* const flag_target = (direct && direct_signal_env && want_flag > 0) ? d_target_flag_ : nullptr;
+    if (direct && zc_out) {
+        if (d_done_seq_ != nullptr) strata::kernels::signal_stream_done(d_done_seq_, seq_, s);
+        launched_direct_ = true;
+        return true;
+    }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
         try {
             if (d_blocks_finished_ != nullptr) {

@@ -28,4 +28,8 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream);
+/// Fused native_router_top10_multi + native_route_resident (`STRATA_FUSE_ROUTE_RES`, default ON):
+void native_router_top10_multi_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer,
+                                        int n_tok, float margin, int rank_lo, int rank_hi, unsigned long long* stats,
+                                        void* stream);
 }
