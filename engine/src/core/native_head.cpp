@@ -385,7 +385,7 @@ bool NativeHead::load_tp2(const std::vector<std::string>& shards, int64_t n_in, 
         n_out1_ = (int) n_out1;
         type_ = (int) tensor->type;
         std::fprintf(stderr, "strata generate: TP=2 native %s head split: GPU%d %d rows (%.1f MiB) + GPU%d %d rows (%.1f MiB)\n",
-                     strata::ggml_type_name((uint32_t) type_),
+                     strata::gguf_type_name((uint32_t) type_),
                      device_, n_out0_, (double) bytes0 / 1048576.0,
                      tp2_peer_dev_, n_out1_, (double) bytes1 / 1048576.0);
         return true;

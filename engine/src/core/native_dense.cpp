@@ -208,6 +208,11 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
+struct OnDevice {
+    int prev = -1;
+    explicit OnDevice(int dev) { if (dev >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != dev) (void) cudaSetDevice(dev); else prev = -1; }
+    ~OnDevice() { if (prev >= 0) (void) cudaSetDevice(prev); }
+};
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
     WeightRef* ref;
