@@ -496,14 +496,6 @@ __global__ void route_multi_resident_k(const float* __restrict__ logits, int32_t
         }
     }
 }
-void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
-                           int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {
-    if (!stream || n_tok < 1 || !res_layer) throw std::invalid_argument("native_route_resident: bad arguments");
-    route_resident_k<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
-}
 void native_router_top10_multi_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer,
                                         int n_tok, float margin, int rank_lo, int rank_hi, unsigned long long* stats,
                                         void* stream) {
