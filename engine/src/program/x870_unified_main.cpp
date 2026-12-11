@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -104,7 +106,7 @@ Geom detect_from_gguf(const std::string& path, std::string& reason) {
         reason = "gguf(" + path + ": embd=" + std::to_string(n_embd) + ",exp=" + std::to_string(n_expert) + ")";
         return Geom::kQ4Lite;
     }
-    if (n_embd == 4096 || n_expert == 512) {
+    if (n_embd == 2560 || n_embd == 4096 || n_expert == 512) {
         reason = "gguf(" + path + ": embd=" + std::to_string(n_embd) + ",exp=" + std::to_string(n_expert) + ")";
         return Geom::kFlashNext;
     }
@@ -158,7 +160,8 @@ Geom detect_geometry(int argc, char** argv, std::string& reason) {
     std::vector<std::string> candidates;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if ((a == "--dense" || a == "--model" || a == "--gguf" || a == "--native-head" ||
+        if ((a == "--native" || a == "--native-dense-gguf" || a == "--ple-gguf" ||
+             a == "--dense" || a == "--model" || a == "--gguf" || a == "--native-head" ||
              a == "--experts" || a == "--pack" || a == "-m") && i + 1 < argc) {
             candidates.push_back(argv[i + 1]);
         } else if (a.size() > 5 && a.compare(a.size() - 5, 5, ".gguf") == 0) {
