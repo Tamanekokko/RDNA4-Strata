@@ -62,7 +62,13 @@ namespace {
 // STRATA_BATCH_GDN_GROUPS / STRATA_BATCH_ATTN_ROWS by default), Metal and SYCL keep the 0.1.75.1 limits (8 rows; the commit groups one-row
 // runs only).
 bool nv8211_batch_wide() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+#if defined(STRATA_USE_HIP)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_BATCH_WIDE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+#elif defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
     return false;
 #else
     return strata::nv8211_current();

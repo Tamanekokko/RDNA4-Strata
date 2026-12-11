@@ -60,10 +60,16 @@ void check(const char* what) {
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
 __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
+#if defined(__HIPCC__)
+    int x32;
+    __builtin_memcpy(&x32, (const uint8_t*) x + (size_t) i32 * 4, 4);
+    return x32;
+#else
     const uint16_t* x16 = (const uint16_t*) x;
     int x32 = x16[2 * i32 + 0] << 0;
     x32 |= x16[2 * i32 + 1] << 16;
     return x32;
+#endif
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
@@ -1219,12 +1225,21 @@ template<> struct Split<18> {   // IQ3_XXS
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
             if constexpr (STAGE_GRID) {
+#if defined(__HIPCC__)
+                const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7fu;
+                const uint32_t sb = v | ((__popc(v) & 1u) << 7);
+                const uint32_t xl = ((sb & 0x0Fu) * 0x00204081u) & 0x01010101u;
+                const uint32_t xh = ((sb >> 4) * 0x00204081u) & 0x01010101u;
+                r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ (xl * 0xFFu)) + xl);
+                r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ (xh * 0xFFu)) + xh);
+#else
                 // The staged tables hold one mask per 7-bit sign field; bit 7 of the field is the next group's
                 // first sign, which unpack_ksigns cancels, so masking it off is the same value.
                 const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7f;
                 const uint32_t ml = s_grid[256 + v], mh = s_grid[384 + v];
                 r.g[l0 + 0] = (int) ((grid_pos.x ^ ml) + (ml & 0x01010101u));
                 r.g[l0 + 1] = (int) ((grid_pos.y ^ mh) + (mh & 0x01010101u));
+#endif
             } else {
                 const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
                 const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1260,7 +1275,12 @@ template<> struct Split<21> {   // IQ3_S
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
+#if defined(__HIPCC__)
+        int2 qs_packed;
+        __builtin_memcpy(&qs_packed, bq3->qs + (size_t) iqs * 4, 8);
+#else
         const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+#endif
         const uint8_t* qs = (const uint8_t*) &qs_packed;
         const int qh = bq3->qh[iqs / 2];
         const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
@@ -1272,11 +1292,19 @@ template<> struct Split<21> {   // IQ3_S
             const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
                                             grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
             if constexpr (STAGE_GRID) {
+#if defined(__HIPCC__)
+                const uint32_t sb = signs_packed_8[l0 / 2];
+                const uint32_t xl = ((sb & 0x0Fu) * 0x00204081u) & 0x01010101u;
+                const uint32_t xh = ((sb >> 4) * 0x00204081u) & 0x01010101u;
+                r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ (xl * 0xFFu)) + xl);
+                r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ (xh * 0xFFu)) + xh);
+#else
                 // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
                 // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
                 const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]], mh = s_grid[768 + signs_packed_8[l0 / 2]];
                 r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ ml) + (ml & 0x01010101u));
                 r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ mh) + (mh & 0x01010101u));
+#endif
             } else {
                 const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
                 const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
@@ -2091,6 +2119,7 @@ __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t*
                                                const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
     using S = Split<TY>;
+    constexpr bool kReuseU = (TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22);
 #pragma unroll
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
     for (int k = t; k < KITEMS; k += 32) {
@@ -2100,8 +2129,18 @@ __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t*
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
-                sa[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                sb[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                if constexpr (kReuseU) {
+                    const block_q8_1& bx = (x + off[c] + kbx * (F::qk / 32))[iqs / 2];
+                    int u[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u[j] = get_int_b4(bx.qs, j);
+                    const float d8 = __low2float(bx.ds);
+                    sa[c] += S::apply_u(wa, u, d8);
+                    sb[c] += S::apply_u(wb, u, d8);
+                } else {
+                    sa[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
+                    sb[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                }
             }
     }
     float a16[NC], b16[NC];
@@ -2114,8 +2153,18 @@ __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t*
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
-                a16[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                b16[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                if constexpr (kReuseU) {
+                    const block_q8_1& bx = (x + off[c] + kbx * (F::qk / 32))[iqs / 2];
+                    int u[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u[j] = get_int_b4(bx.qs, j);
+                    const float d8 = __low2float(bx.ds);
+                    a16[c] += S::apply_u(wa, u, d8);
+                    b16[c] += S::apply_u(wb, u, d8);
+                } else {
+                    a16[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
+                    b16[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                }
             }
     }
 #pragma unroll
@@ -6671,7 +6720,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, bool RB128 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6690,7 +6739,11 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
+#if defined(__HIPCC__)
+    constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17) ? 1024 : (TD == 16 || TD == 21) ? 512 : (TD == 18) ? 256 : 1;
+#else
     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
+#endif
     __shared__ uint32_t sgrid[kGridN];
     extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
     const int g = blockIdx.y;
@@ -6707,11 +6760,15 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
         stage_iq2_split<1024>(sgrid, iq2s_grid, tid, 256);
     } else if constexpr (TD == 18) {
         sgrid[tid] = iq3xxs_grid[tid];
+#if !defined(__HIPCC__)
         stage_iq3xxs_masks(sgrid, tid, 256);
+#endif
     } else if constexpr (TD == 21) {
         for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
+#if !defined(__HIPCC__)
         sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
         sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+#endif
     }
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
@@ -6723,7 +6780,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
-                                     (NV16_SUB8 && TD == 40 && n_items == 16));
+                                     (NV16_SUB8 && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
@@ -6731,15 +6788,25 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
-            for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
+            const int n_words = cn * hb * 9;
+            if (((n_words & 3) == 0) && ((((uintptr_t) src) & 15) == 0)) {
+                const int4* src4 = (const int4*) src;
+                int4* dst4 = (int4*) sh_raw;
+                const int n4 = n_words >> 2;
+                for (int i = tid; i < n4; i += NT) dst4[i] = src4[i];
+            } else {
+                for (int i = tid; i < n_words; i += NT) sh_raw[i] = src[i];
+            }
         }
         __syncthreads();
         if constexpr (kCanSub8) if (use_sub8) {
             // 8-lane sub-warp (4 rows/warp = 32 rows/block in 2 passes of 32 = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 3);   // 0..31 within block
             const int slane = tid & 7;        // 0..7 within sub-warp
-            for (int p = 0; p < 2; ++p) {
-                const int r = blockIdx.x * LDS_RB + p * 32 + sub_row;
+            constexpr int kPasses8 = RB128 ? 4 : 2;
+            constexpr int kRb8 = RB128 ? 128 : LDS_RB;
+            for (int p = 0; p < kPasses8; ++p) {
+                const int r = blockIdx.x * kRb8 + p * 32 + sub_row;
                 if (r >= nrow) break;
                 const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
                 auto pass8 = [&](auto ntc) {
@@ -6986,7 +7053,11 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     static_assert(NT == 256 || (NT == 512 && !kHasGrid && TG != 40), "native_gu_fused_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
     // Split-bank u32 grid (IQ2_XXS=512, IQ2_XS=1024, IQ2_S=2048); IQ3_XXS=512, IQ3_S=1024 with staged sign masks.
+#if defined(__HIPCC__)
+    constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17) ? 1024 : (TG == 16 || TG == 21) ? 512 : 256) : 1;
+#else
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
+#endif
     __shared__ uint32_t sgrid[kGridN];
     __shared__ float res[LDS_NT][64];
     extern __shared__ int sx_raw[];
@@ -7004,11 +7075,15 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         stage_iq2_split<1024>(sgrid, iq2s_grid, tid, 256);
     } else if constexpr (TG == 18) {
         sgrid[tid] = iq3xxs_grid[tid];
+#if !defined(__HIPCC__)
         stage_iq3xxs_masks(sgrid, tid, 256);
+#endif
     } else if constexpr (TG == 21) {
         for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
+#if !defined(__HIPCC__)
         sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
         sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+#endif
     }
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const float s_gate = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 0) : 1.0f;
@@ -7023,9 +7098,24 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
-        for (int j = 0; j < cn; ++j) {
-            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
+        if (((xb * 9) & 3) == 0) {
+            const int n4 = (xb * 9) >> 2;
+            int4* dst4_base = (int4*) sx_raw;
+            for (int j = 0; j < cn; ++j) {
+                const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+                if ((((uintptr_t) src) & 15) == 0) {
+                    const int4* src4 = (const int4*) src;
+                    int4* dst4 = dst4_base + j * n4;
+                    for (int i = tid; i < n4; i += NT) dst4[i] = src4[i];
+                } else {
+                    for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
+                }
+            }
+        } else {
+            for (int j = 0; j < cn; ++j) {
+                const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+                for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
+            }
         }
         __syncthreads();
         const int kitems = nb * F::ipb;
@@ -7835,7 +7925,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
-        } else if (strata::core::rdna23_active()) {
+        } else if (strata::core::rdna23_active() || ([] {
+            static const bool g12_s16 = [] {
+                const char* v = std::getenv("STRATA_G12_SUB16");
+                return v != nullptr && v[0] == '1';
+            }();
+            return g12_s16;
+        })()) {
         switch (L.gu_type) {
             case 8:  native_gu_fused_kernel<8, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 10: native_gu_fused_kernel<10, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -8023,7 +8119,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-#define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
+#define STRATA_DOWN_LDS_PDL(T) do { static const bool _s8 = [] { const char* v = std::getenv("STRATA_DOWN_SUB8_16"); return v && v[0] != '0'; }(); static const bool _rb128 = [] { const char* v = std::getenv("STRATA_DOWN_RB128"); return v && v[0] != '0'; }(); if (_s8 && L.n_ff == 512 && (T == 16 || T == 17 || T == 18 || T == 21 || T == 22 || T == 29)) { if (_rb128) { const dim3 gl128((unsigned) ((L.n_embd + 127) / 128), gl.y); launch_pdl(native_down_lds_kernel<T, 256, false, true, false, true>, gl128, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); } else launch_pdl(native_down_lds_kernel<T, 256, false, true, false, false>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); } else launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); } while (0)
 #define STRATA_DOWN_LDS_PDL_H(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #define STRATA_DOWN_LDS_PDL_512(T) launch_pdl(native_down_lds_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)

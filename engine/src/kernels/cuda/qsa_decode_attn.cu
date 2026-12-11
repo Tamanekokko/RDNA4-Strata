@@ -419,7 +419,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_kernel(const float
 }
 
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
-template <int KV_MODE>
+template <int KV_MODE, bool LANE_CELL = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q, QsaAttnPoolsRows rows,
                                                                   const int32_t* ids,
                                                                   const int32_t* step, int n_kv_heads,
@@ -428,8 +428,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q
                                                                   float* part_m,
                                                                   float* part_l, int n_chunks, int cap,
                                                                   long long scratch_stride) {
-    attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
-                                                  part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                                      part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
 #if !defined(__HIPCC__)
@@ -1374,13 +1374,25 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
-    bool per_row = lane_cell_rows;
+    static const int rows_lc_mode = [] {
+        const char* v = std::getenv("STRATA_ATTN_ROWS_LC");
+#if defined(__HIPCC__)
+        // Default on HIP (q4par): 0 = batched warp-coalesced for n_q>1 (fastest at batch=8), LC for n_q==1.
+        // STRATA_ATTN_ROWS_LC=1 forces LC in batched rows; =-1 restores legacy per-row fallback.
+        if (!v || v[0] == '\0') return 0;
+        return std::atoi(v);
+#else
+        return (v && v[0] == '1') ? 1 : -1;
+#endif
+    }();
+    const bool use_lc_rows = lane_cell_rows && (rows_lc_mode > 0 || (rows_lc_mode == 0 && n_q == 1));
+    bool per_row = lane_cell_rows && (rows_lc_mode < 0);
     for (int64_t r = 0; !per_row && r < n_q; ++r) {
         if (!rows.p[r].page_table || attn_kv_mode(rows.p[r]) != kv_mode) per_row = true;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = false;
-    if (!per_row && pre75_attn()) {
+    if (!per_row && !use_lc_rows && pre75_attn()) {
         if (pre75_slots_on()) use_pre75 = true;
         else per_row = true;
     }
@@ -1413,8 +1425,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     } else
 #endif
     {
-#define STRATA_ATTN_ROWS(M) launch_pdl(attn_chunk_rows_kernel<M>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, \
-        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS(M) do { if (use_lc_rows) launch_pdl(attn_chunk_rows_kernel<M, true>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_rows_kernel<M, false>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
         if (kv_mode == 3) STRATA_ATTN_ROWS(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
         else if (kv_mode == 1) STRATA_ATTN_ROWS(1);
