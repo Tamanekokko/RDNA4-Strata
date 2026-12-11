@@ -285,6 +285,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     asks_greedy,
     check_request_sampling,
     clean_shared_defaults,
+    script_guard_name,
     default_model_name,
     desktop_vram_note,
     explicit_no_key,
@@ -368,6 +369,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import script_guard  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1690,6 +1692,12 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        sgt = sampling.get("strata_script")
+        if isinstance(sgt, dict):
+            keys += " script_table=" + str(sgt["table"]).encode().hex()
+            keys += f" script_allow={sgt['allow']}" if sgt.get("allow") else ""
+            keys += f" script_pending={sgt['pending']}" if sgt.get("pending") else ""
+            keys += " script_code=1" if sgt.get("code") else ""
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -4708,6 +4716,9 @@ class Service:
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
+        self.script_guard: dict | str | None = None
+        self.script_guard_counts = {"requests": 0, "rewinds": 0, "passed": 0}
+        self.script_guard_unsupported = False
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
@@ -6464,6 +6475,34 @@ class Service:
                 raise ValueError(
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
+    def _script_guard(self, sampling, ids):
+        want = (sampling or {}).get("script_guard")
+        want = self.script_guard if want is None else want
+        if not isinstance(want, dict):
+            return None
+        info = getattr(self.engine, "info", {}) or {}
+        if info.get("logit_bias") != 1 or getattr(self.engine, "batch", 0):
+            if not self.script_guard_unsupported:
+                self.script_guard_unsupported = True
+                print("[strata] script guard: not applied - this engine takes no logit_bias", flush=True)
+            return None
+        with self.status_lock:
+            self.script_guard_counts["requests"] += 1
+        soft = want.get("soft_bias", script_guard.default_soft_bias(want["lang"]))
+        voc = script_guard.vocab(self.tok, want["lang"], soft)
+        table = None
+        st_ver = int(info.get("script_table") or 0)
+        tver = 0
+        if st_ver >= 1 and voc.n_vocab and (voc.token_chars or voc.soft):
+            tver = min(st_ver, 2)
+            try:
+                table_dir = Path.home() / ".local" / "state" / "strata" / "script-tables"
+                table = voc.table(table_dir, version=tver)
+            except OSError as e:
+                print(f"[strata] script guard: cannot write its table ({e}); falling back to logit_bias", flush=True)
+                tver = 0
+        return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=tver)
+
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
@@ -6532,6 +6571,7 @@ class Service:
                 }
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
+        sg = self._script_guard(sampling, ids)
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -6722,8 +6762,13 @@ class Service:
                         pass_n += 1
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        n_call = max_new - n
+                        if sg is not None:
+                            sg.active = sg.active or parser.state not in ("reasoning", "rcall")
+                            sg.restart = False
+                            pass_sampling, n_call = sg.sampling(pass_sampling, n_call, raw_ids)
+                        gen = self.engine.generate(prompt, n_call, pass_sampling, cancel, embeddings=emb) if emb \
+                            else self.engine.generate(prompt, n_call, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -6766,7 +6811,23 @@ class Service:
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
+                                was_pending = detok.pending()
                                 piece = detok.push(t)
+                                if sg is not None and sg.active:
+                                    if piece and sg.banned(piece):
+                                        start = sg.leak(was_pending, len(raw_ids) - 1, len(seg))
+                                        with self.status_lock:
+                                            self.script_guard_counts["passed" if start is None else "rewinds"] += 1
+                                        if start is not None:
+                                            drop = len(raw_ids) - start
+                                            sg.ban_next, sg.restart = raw_ids[start], True
+                                            del raw_ids[start:], seg[-drop:]
+                                            n -= drop
+                                            detok = Detokenizer(self.tok)
+                                            break
+                                        print(f"[strata] script guard: let {piece!r} through at {n} tokens (after "
+                                              f"{sg.rewinds} rewinds, or part of it was sent)", flush=True)
+                                    sg.follow(was_pending, piece, detok.pending(), len(raw_ids) - 1)
                                 tail = (tail + piece)[-2:]
                                 if inkling_special_ids is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
@@ -6813,6 +6874,10 @@ class Service:
                                     elif parser.state == "content" and parser.clean and not detok.pending():
                                         opens = True
                                         break
+                                if (sg is not None and not sg.active and parser.state not in ("reasoning", "rcall")
+                                        and parser.clean and not detok.pending()):
+                                    sg.active = sg.restart = True
+                                    break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -6865,6 +6930,12 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if (sg is not None and (sg.restart or sg.one_token) and finish == "length"
+                                and n < max_new and not cancel.is_set()
+                                and not (wrap or opens or repeated or looped)
+                                and recover_prompt is None and (stops is None or stops.hit is None)):
+                            prompt = prompt + seg
+                            continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -8490,6 +8561,9 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
+                    sg_header = self.headers.get("X-Strata-Script-Guard") or self.headers.get("X-XeStrata-Script-Guard")
+                    if sg_header and isinstance(req, dict) and req.get("script_guard") is None:
+                        req["script_guard"] = script_guard.parse(sg_header, "X-Strata-Script-Guard")
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
@@ -8638,7 +8712,8 @@ def make_handler(svc: Service):
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded()}
+                     "is_sleeping": not svc.loaded(),
+                     "script_guard": script_guard_name(svc.shared.get("script_guard") or svc.script_guard)}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
@@ -10353,6 +10428,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
     if a.strict_model or cfg.get("strict_model") is True:
         svc.strict_model = True
+    try:
+        svc.script_guard = script_guard.setting(cfg, os.environ)
+    except ValueError as e:
+        raise SystemExit(f"[strata] {e}") from None
+    if isinstance(svc.script_guard, dict):
+        print(f"[strata] script guard: {script_guard_name(svc.script_guard)} for every request that names none "
+              '(a request\'s "script_guard": "off" turns it off for that request)', flush=True)
     svc.api_key = preflight_api_key
     # #5004 (the config's "api_keys"): keys with their own admission limits.  They are keys the server accepts,
     # so they join the accepted set before the telemetry-key clash check below sees it.  The reservations are

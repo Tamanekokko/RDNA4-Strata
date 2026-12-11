@@ -28,6 +28,7 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/tp2_p2p.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -814,7 +815,13 @@ private:
     uint32_t *h_tree_anc_ = nullptr, *m_tree_anc_ = nullptr, *d_tree_anc_ = nullptr;
     int32_t* step_tree_attn_ = nullptr;
     int32_t *h_tree_commit_ = nullptr, *m_tree_commit_ = nullptr, *d_tree_commit_ = nullptr;
-    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_peer_[2][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_peer_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t commit_peer_exec_ = nullptr;
+    Tp2P2p tp2_;
+    bool tp2_gdn_synced_ = false;
+    bool tp2_gdn_dirty_ = false;   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
