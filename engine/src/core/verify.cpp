@@ -2420,7 +2420,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool gdn_sidem = sidem && !has_gdn_l;
                 const bool gdn_side_proj = side_proj && !has_gdn_l;
                 const bool gdn_br = br && !has_gdn_l;
-                const bool use_mk = !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
+                const bool use_tp2_gdn = !has_gdn_l && tp2_.gdn_active() && !batch_rec_ && !tree_rec_ && !self_commit && tb == 0 && G == 1 &&
+                                         lb_ == 0 && le_ == g.n_layers && next_ == nullptr;
+                const bool use_mk = !use_tp2_gdn && !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !gdn_br && !gdn_sidem && !gdn_side_proj && !batch_rec_ && !self_commit &&
 #else
                 const bool use_tp2_gdn = tp2_.gdn_active() && !batch_rec_ && !tree_rec_ && !self_commit && tb == 0 && G == 1 &&
