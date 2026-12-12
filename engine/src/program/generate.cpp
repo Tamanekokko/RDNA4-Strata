@@ -3767,7 +3767,16 @@ std::atomic<bool> g_prompt_stop_req{false};
 // expert on neither is computed by nobody, so its rows would be stale or zero and the answer would differ; LOSSY accepts that).
 // Otherwise one log line and the normal peer path.
 void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
-    if (!peer.valid() || !peer.autonomous()) return;
+    if (!peer.valid()) return;
+    if (peer.autonomous_hybrid()) {
+        if (adapt_overlap()) {
+            peer.set_autonomous_hybrid(false);
+            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_HYBRID is off with STRATA_ADAPT_OVERLAP=1\n");
+        } else {
+            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_HYBRID=1: GPU1 autonomous P2P peer active alongside CPU fallback\n");
+        }
+    }
+    if (!peer.autonomous()) return;
     const auto env_on = [](const char* name) { const char* e = std::getenv(name); return e != nullptr && std::atoi(e) != 0; };
     bool sm120 = false;
 #if !defined(STRATA_USE_HIP)
@@ -13007,12 +13016,12 @@ int main(int argc, char** argv) {
 #else
     constexpr bool serve_share_cuda_build = true;
 #endif
-    const bool serve_share_layout = strata::prefill::share_rules::default_share_layout(
+    const bool serve_share_layout = o.peer_device < 0 && strata::prefill::share_rules::default_share_layout(
         (int) stages.size(), multi_gpu,
         strata::prefill::share_rules::split_share_env_of(std::getenv("STRATA_SPLIT_CPU_SHARE")),
         serve_share_cuda_build);
     if (o.serve) {
-        if (stages.empty() && !multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
+        if (stages.empty() && !multi_gpu && o.peer_device < 0 && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
             strata::prefill::Prefill::set_card_expert_share(
                 (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert),
                 xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0,
@@ -14716,9 +14725,9 @@ int main(int argc, char** argv) {
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+            peer.bind_verifier_buffers(0, ver.h_seq(), peer.autonomous_hybrid() ? ver.h_flag() + 3 : ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
             if (pipe) {
-                peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
+                peer.bind_verifier_buffers(1, ver_b.h_seq(), peer.autonomous_hybrid() ? ver_b.h_flag() + 3 : ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
             }
         }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -26280,11 +26289,11 @@ int main(int argc, char** argv) {
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
-    if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
+    if (!multi_gpu && o.peer_device < 0 && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
     // #1595: not by default when the cache holds every expert (nothing to take)
-    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
-        !multi_gpu && !o.no_pool && o.batch <= 0 &&
+    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && o.peer_device < 0 && !o.no_pool,
+        !multi_gpu && o.peer_device < 0 && !o.no_pool && o.batch <= 0 &&
         strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
         share_default_ok());   // H11   // before the chunk below sizes the loan
     bool kvg_started = false;   // the elastic K/V took this run's cells
@@ -26881,7 +26890,7 @@ int main(int argc, char** argv) {
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+            peer.bind_verifier_buffers(0, ver.h_seq(), peer.autonomous_hybrid() ? ver.h_flag() + 3 : ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
         }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());

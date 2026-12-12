@@ -3,6 +3,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 namespace strata::kernels {
 bool rdna_q80_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
@@ -1917,9 +1918,11 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
         return false;
     }
     try {
-        const bool cache_rx = [] {
+        const bool cache_rx = [this] {
             const char* v = std::getenv("STRATA_TP2_CACHE_RX");
-            return v != nullptr && v[0] == '1';
+            if (v != nullptr && v[0] != '\0') return v[0] == '1';
+            cudaDeviceProp p{};
+            return cudaGetDeviceProperties(&p, dev1_) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
         }();
         for (const Op& op : ops_) {
             if (op.kind == OpKind::HeadChunk) {

@@ -5789,18 +5789,51 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch &&
+                                  (!device_plan || d.plan->device_hits_only));
     bool any_cpu = false;
     bool any_tail = false;
+    uint32_t cpu_mask[4] = {0u, 0u, 0u, 0u};
     for (int64_t i = 0; i < n; ++i) {
-        if (kind[i] == -1) any_cpu = true;        // -2: skipped (STRATA_ROUTE_TAIL_SKIP), host zeroes row below
-        else if (kind[i] == -2) any_tail = true;
+        if (kind[i] == -1) {
+            any_cpu = true;        // -2: skipped (STRATA_ROUTE_TAIL_SKIP), host zeroes row below
+            if (i < 128) cpu_mask[i >> 5] |= 1u << (i & 31);
+        } else if (kind[i] == -2) {
+            any_tail = true;
+            if (i < 128) cpu_mask[i >> 5] |= 1u << (i & 31);
+        }
     }
-    const bool can_peer_signal = (!any_cpu && !any_tail && gpu_zeroes_hits && d.remote_count == 0 && d.plan != nullptr && d.plan->want_flag > 0);
+    const bool hybrid_peer = (d.peer != nullptr && d.peer->autonomous_hybrid() && d.plan != nullptr &&
+                              d.plan->device_hits_only && d.plan->p2p_cpu_mask != nullptr && n <= 128);
+    if (hybrid_peer) {
+        for (int w = 0; w < 4; ++w) d.plan->p2p_cpu_mask[w] = cpu_mask[w];
+        if (!any_cpu && !any_tail && d.plan->p2p_skip_flag != nullptr && d.plan->p2p_skip_val > 0) {
+            *d.plan->p2p_skip_flag = d.plan->p2p_skip_val;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!any_cpu && !any_tail) {
+            for (int64_t i = 0; i < n; ++i) {
+                if (kind[i] == 0) ++d.cache_hits;
+                else { ++d.offload_entries; if (kind[i] == 2) ++d.peer_entries; }
+            }
+            ++d.layers;
+            d.experts += n_tok * k;
+            return;
+        }
+    }
+    const bool can_peer_signal = (!hybrid_peer && !any_cpu && !any_tail && gpu_zeroes_hits && d.remote_count == 0 && d.plan != nullptr && d.plan->want_flag > 0);
     const uint32_t peer_want = can_peer_signal ? d.plan->want_flag : 0;
-    if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
+    if (!hybrid_peer && d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
-        float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode())
+        const bool p2p_to_parts = (d.plan != nullptr && d.plan->device_hits_only && !any_cpu && !any_tail &&
+                                   d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode() &&
+                                   d.plan->p2p_skip_flag != nullptr && d.plan->p2p_skip_val > 0);
+        if (p2p_to_parts) {
+            *d.plan->p2p_skip_flag = d.plan->p2p_skip_val;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode() &&
+                           (!d.plan->device_hits_only || p2p_to_parts))
                               ? d.plan->hit_out_dev
                               : out;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out, peer_want)) {
@@ -5917,8 +5950,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
-                if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
-                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                if (!((kind[i] == 2 && d.peer != nullptr && (d.peer->launched_direct() || hybrid_peer)) ||
+                      ((gpu_zeroes_hits || hybrid_peer) && (kind[i] == 0 || kind[i] == 1))))
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
             }

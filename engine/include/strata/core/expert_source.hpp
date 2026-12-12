@@ -436,6 +436,9 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    volatile uint32_t* p2p_skip_flag = nullptr; ///< mapped host flag raised when P2P wrote all misses directly
+    uint32_t p2p_skip_val = 0;                  ///< monotonic ring value for p2p_skip_flag
+    volatile uint32_t* p2p_cpu_mask = nullptr;  ///< 4x uint32_t mask of CPU-computed rows (n <= 128)
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with

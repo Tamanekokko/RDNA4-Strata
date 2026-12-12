@@ -730,9 +730,10 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
     for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+    if (h_flag_ != nullptr) ((volatile uint32_t*) h_flag_)[3] = UINT32_MAX;
     // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
     // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
-    if (peer_autonomous_ && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
+    if ((peer_autonomous_ || peer_hybrid_) && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     const OnDevice on_device(device_);
@@ -938,6 +939,7 @@ Verifier::~Verifier() {
 void Verifier::set_peer(PeerExperts* peer, int parity) {
     peer_ = peer;
     parity_ = parity;
+    peer_hybrid_ = (peer_ != nullptr && peer_->valid() && peer_->autonomous_hybrid() && !all_resident_ && !always_publish_);
     if (peer_ != nullptr && peer_->valid() && peer_->autonomous()) {
         peer_autonomous_ = true;
         if (!all_resident_ && !always_publish_) {
@@ -3938,14 +3940,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+            if (!fuse_rows) {
+                wait_flag_ge(m_flag_, ring, cs);
+                if (peer_hybrid_) wait_flag_ge(m_flag_ + 3, ring, cs);
+            }
             stamp(l, 23, grp);
             if (fuse_rows)
                 copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                            p_dst, p_counts + 1, cs);
+                                            p_dst, p_counts + 1, cs, m_flag_ + 1 + grp,
+                                            peer_hybrid_ ? m_flag_ + 3 : nullptr,
+                                            peer_hybrid_ ? m_flag_ + 4 + grp * 4 : nullptr);
             else if (dec_batch)
                 copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                      p_dst, p_counts + 1, cs);
+                                      p_dst, p_counts + 1, cs,
+                                      peer_hybrid_ ? m_flag_ + 1 + grp : nullptr,
+                                      peer_hybrid_ ? ring : 0u,
+                                      peer_hybrid_ ? m_flag_ + 4 + grp * 4 : nullptr);
             else
                 copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
@@ -4907,7 +4917,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     }
 #endif
     *(volatile uint32_t*) h_seq_ = 0;
-    *(volatile uint32_t*) h_flag_ = 0;
+    for (int i = 0; i < 16; ++i) ((volatile uint32_t*) h_flag_)[i] = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
@@ -5317,8 +5327,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             });
         }
         const int G_launch = active_tree_ != nullptr ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
-        if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
-            if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
+        if (peer_ != nullptr && peer_->valid() && (peer_autonomous_ || (peer_hybrid_ && device_hits_active() && !last_batch_))) {
+            if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch, peer_hybrid_ ? parts_ : nullptr)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
@@ -5347,8 +5357,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         const int G_launch = active_tree_ != nullptr ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
-        if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
-            if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
+        if (peer_ != nullptr && peer_->valid() && (peer_autonomous_ || (peer_hybrid_ && device_hits_active() && !last_batch_))) {
+            if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch, peer_hybrid_ ? parts_ : nullptr)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
@@ -5518,6 +5528,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
         sink_.peer_signals_flag = false;
+        sink_.p2p_skip_flag = h_flag_ + 1 + grp;
+        sink_.p2p_skip_val = want;
+        sink_.p2p_cpu_mask = h_flag_ + 4 + grp * 4;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
@@ -5850,8 +5863,17 @@ void Verifier::set_plan_slot(int grp) {
         const char* v = std::getenv("STRATA_P2P_DECODE_SCATTER");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    sink_.hit_out_dev = (p2p_scatter && hit_out_ != nullptr && ss_ != nullptr && g_ != nullptr)
-                            ? hit_out_ + (size_t) tb * ss_->k * g_->n_embd
+    static const bool p2p_dev_hits = [] {
+        const char* v = std::getenv("STRATA_P2P_DEV_HITS");
+#if defined(STRATA_USE_HIP)
+        return v != nullptr && v[0] != '\0' ? (v[0] != '0') : true;
+#else
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+#endif
+    }();
+    float* const p2p_base = device_hits_active() ? (p2p_dev_hits ? parts_ : nullptr) : (p2p_scatter ? hit_out_ : nullptr);
+    sink_.hit_out_dev = (p2p_base != nullptr && ss_ != nullptr && g_ != nullptr)
+                            ? p2p_base + (size_t) tb * ss_->k * g_->n_embd
                             : nullptr;
 }
 
@@ -7890,8 +7912,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         strata_store_fence();
         fl_ple_ = false;
     }
-    if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
-        if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss.k, 1, G)) {
+    if (peer_ != nullptr && peer_->valid() && (peer_autonomous_ || (peer_hybrid_ && device_hits_active() && !last_batch_))) {
+        if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss.k, 1, G, peer_hybrid_ ? parts_ : nullptr)) {
             err = "verify: peer autonomous window launch failed";
             return false;
         }
@@ -7996,6 +8018,9 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(grp);
         sink_.want_flag = (fl_k_ == 0 && fl_ple_) ? 0u : want;
         sink_.peer_signals_flag = false;
+        sink_.p2p_skip_flag = h_flag_ + 1 + grp;
+        sink_.p2p_skip_val = want;
+        sink_.p2p_cpu_mask = h_flag_ + 4 + grp * 4;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
         if (pool != nullptr)

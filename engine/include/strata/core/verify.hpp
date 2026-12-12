@@ -921,6 +921,7 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    bool peer_hybrid_ = false;
 
     // device
     void* arena_ = nullptr;
