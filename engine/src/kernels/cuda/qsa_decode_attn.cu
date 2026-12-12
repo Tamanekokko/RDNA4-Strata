@@ -1037,10 +1037,11 @@ bool pre75_attn() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
 #if defined(__HIPCC__)
-    if (cc[dev] == 0) {   // 2: gfx103x, 1: another card
+    if (cc[dev] == 0) {   // 2: gfx103x / gfx12, 1: another card
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-        cc[dev] = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ? 2 : 1;
+        cc[dev] = (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ||
+                   std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) ? 2 : 1;
     }
     return env == 1 || cc[dev] == 2;
 #else
@@ -1076,6 +1077,9 @@ bool pre75_slots_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
         if (v != nullptr) return std::atoi(v) != 0;
+#if defined(__HIPCC__)
+        if (pre75_attn()) return true;
+#endif
         const char* b = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
         if (b != nullptr && std::atoi(b) != 0) return true;
         const char* w = std::getenv("STRATA_QSA_ATTN_BATCH64");
@@ -1086,8 +1090,18 @@ bool pre75_slots_on() {
 #endif
 
 // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
+// On HIP gfx12, pre75_attn() (DPP butterfly) is faster and avoids the 2048 B scratch spill on q4_lite (G=8),
+// so lane_cell_attn() only activates when pre75 is explicitly off (STRATA_ATTN_PRE75=0) or forced (=2).
 bool lane_cell_attn() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ATTN_LANECELL");
+        if (!v) return false;
+#if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT)
+        if (v[0] == '2') return true;
+        if (pre75_attn()) return false;
+#endif
+        return v[0] == '1';
+    }();
     return on;
 }
 
@@ -1103,7 +1117,12 @@ int attn_merge_v2() {
         const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
+#if defined(__HIPCC__)
+    if (env >= 0) return env;
+    return pre75_attn() ? 1 : 0;
+#else
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
+#endif
 }
 
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
@@ -1373,7 +1392,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     cudaStream_t st = (cudaStream_t) stream;
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
-    static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
+    const bool lane_cell_rows = lane_cell_attn();
     static const int rows_lc_mode = [] {
         const char* v = std::getenv("STRATA_ATTN_ROWS_LC");
 #if defined(__HIPCC__)
