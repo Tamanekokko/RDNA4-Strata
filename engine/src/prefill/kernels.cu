@@ -289,14 +289,13 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
-#if !defined(__HIPCC__)
 // K9-C2 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT): 1-block-per-token deterministic HC write + next norm.
 // - Reads bo ONCE (instead of HC=4x) when FUSE_COMBINE=false.
 // - Fuses moe_combine directly into bo_v[GRW_PER4] registers when FUSE_COMBINE=true (0 bo DRAM traffic; bit-exact
 //   with moe_combine4_kernel + gr_write_norm_rs_kernel when DM_BF16=false).
 // - Fuses next-half HC inject dot product (xn16 @ w_inj^T) when FUSE_INJ=true (0 atomics, 0 memsets, 0 xn16 re-read).
 // Reloads xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep regs <= 48 and STACK:0.
-template <bool FUSE_INJ, bool FUSE_COMBINE>
+template <bool FUSE_INJ, bool FUSE_COMBINE, bool FUSE_CVEC = false>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
 __global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
 #else
@@ -317,7 +316,11 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
     uint16_t* __restrict__ xn16,
     uint16_t* __restrict__ xn16_lo,
     float* __restrict__ inj_out,
-    int64_t ldx, int f16img) {
+    int64_t ldx, int f16img,
+    const float* __restrict__ cv_v = nullptr,
+    const float* __restrict__ cv_s = nullptr,
+    const int* __restrict__ cv_on = nullptr,
+    int cv_mode = 0) {
     static_assert((N & 3) == 0, "gr_write_norm_rs_tok_kernel requires N % 4 == 0");
     constexpr int N4 = N / 4;
     __shared__ float sh[32];
@@ -393,6 +396,12 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 #pragma unroll
         for (int j = 0; j < HC; ++j) inj_acc[j] = 0.0f;
     }
+    float cv_sc = 0.0f;
+    bool cv_steer = false;
+    if constexpr (FUSE_CVEC) {
+        cv_sc = *cv_s;
+        cv_steer = (*cv_on != 0 && cv_sc != 0.0f);
+    }
 
 #pragma unroll 1
     for (int c = 0; c < HC; ++c) {
@@ -410,11 +419,51 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
                 const float4 rv = r4[d4];
                 const float4 xv = make_float4(fmaf(bo_v[k].x, sc, rv.x), fmaf(bo_v[k].y, sc, rv.y),
                                               fmaf(bo_v[k].z, sc, rv.z), fmaf(bo_v[k].w, sc, rv.w));
-                r4[d4] = xv;
+                if constexpr (FUSE_CVEC) {
+                    if (!cv_steer) r4[d4] = xv;
+                } else {
+                    r4[d4] = xv;
+                }
                 reinterpret_cast<float4*>(xs)[d4] = xv;
             }
         }
         __syncthreads();
+        if constexpr (FUSE_CVEC) {
+            if (cv_steer) {
+                const float4* cv4 = reinterpret_cast<const float4*>(cv_v);
+                if (cv_mode == 0) {
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int d = tid; d < N; d += 256) dot = fmaf(xs[d], cv_v[d], dot);
+                    const float d_scaled = block_sum(dot, sh) * cv_sc;
+#pragma unroll
+                    for (int k = 0; k < GRW_PER4; ++k) {
+                        const int d4 = tid + k * 256;
+                        if (d4 < N4) {
+                            const float4 vl = __ldg(cv4 + d4);
+                            float4 xv = reinterpret_cast<float4*>(xs)[d4];
+                            xv = make_float4(fmaf(-d_scaled, vl.x, xv.x), fmaf(-d_scaled, vl.y, xv.y),
+                                             fmaf(-d_scaled, vl.z, xv.z), fmaf(-d_scaled, vl.w, xv.w));
+                            r4[d4] = xv;
+                            reinterpret_cast<float4*>(xs)[d4] = xv;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < GRW_PER4; ++k) {
+                        const int d4 = tid + k * 256;
+                        if (d4 < N4) {
+                            const float4 vl = __ldg(cv4 + d4);
+                            float4 xv = reinterpret_cast<float4*>(xs)[d4];
+                            xv = make_float4(xv.x + vl.x, xv.y + vl.y, xv.z + vl.z, xv.w + vl.w);
+                            r4[d4] = xv;
+                            reinterpret_cast<float4*>(xs)[d4] = xv;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
         float ss = 0.0f;
 #pragma unroll
         for (int d = tid; d < N; d += 256) ss += xs[d] * xs[d];
@@ -472,7 +521,6 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         }
     }
 }
-#endif
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
 // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
 // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
@@ -3112,38 +3160,73 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 // mix (x_c = R * rs * w, sum of x_c * sigmoid(gated_c), / 4) runs in registers, in gr_mix_r_kernel's order.  The
 // GEMM sums K in another order than hipBLASLt: rounding-level, hence opt-in and quality-gated.
 #if defined(__HIPCC__)
-typedef __bf16 um_b16 __attribute__((ext_vector_type(16)));
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
+    defined(__gfx1151__)
+#define STRATA_UM_GFX11 1
+#define STRATA_UM_GFX12 0
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+#define STRATA_UM_GFX11 0
+#define STRATA_UM_GFX12 1
+#else
+#define STRATA_UM_GFX11 0
+#define STRATA_UM_GFX12 0
+#endif
+#if STRATA_UM_GFX12
+constexpr int UM_KL = 8;
+#define UM_KOFF(hi) ((hi) * 8)
+#define UM_ROW(i, hi) ((hi) * 8 + (i))
+#else
+constexpr int UM_KL = 16;
+#define UM_KOFF(hi) 0
+#define UM_ROW(i, hi) (2 * (i) + (hi))
+#endif
+typedef __bf16 um_b16 __attribute__((ext_vector_type(UM_KL)));
 typedef float um_f8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ um_f8 um_wmma(um_b16 a, um_b16 b, um_f8 c) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if STRATA_UM_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#elif STRATA_UM_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 #else
-    (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
+    (void) a; (void) b; return c;   // not a WMMA device pass: never launched (runtime gate)
 #endif
 }
 constexpr int UM_T = 256, UM_D = 16, UM_LD = LR + 8;   // a block: 256 tokens x 16 columns x the 4 streams
-__device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {   // 16 BF16 (32 bytes, 16-byte aligned)
+__device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {
+#if STRATA_UM_GFX12
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint32_t w[4] = {a.x, a.y, a.z, a.w};
+    return __builtin_bit_cast(um_b16, w);
+#else
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(um_b16, w);
-}
-// The FP16 prompt path (g_act_f16, STRATA_HIP_PROMPT_F16=1): lo16 holds FP16 bits, so the same product runs on the FP16 matrix-core
-// builtin; the BF16 w_up rows are converted to FP16 while they are staged (bf_to_hf_conv, the conversion the FP16 GEMM route applies;
-// a BF16 value is exact in FP16 above 6e-5).  FP32 accumulate, same K order as the BF16 kernel.
-typedef _Float16 um_h16 __attribute__((ext_vector_type(16)));
-__device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#else
-    (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
 #endif
 }
-__device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) {   // 16 FP16 (32 bytes, 16-byte aligned)
+// The FP16 prompt path (g_act_f16, STRATA_HIP_PROMPT_F16=1): lo16 holds FP16 bits, so the same product runs on the F16
+// builtin; the BF16 w_up rows are converted to FP16 while they are staged (bf_to_hf_conv).
+typedef _Float16 um_h16 __attribute__((ext_vector_type(UM_KL)));
+__device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
+#if STRATA_UM_GFX11
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#elif STRATA_UM_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b; return c;   // not a WMMA device pass: never launched (runtime gate)
+#endif
+}
+__device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) {
+#if STRATA_UM_GFX12
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint32_t w[4] = {a.x, a.y, a.z, a.w};
+    return __builtin_bit_cast(um_h16, w);
+#else
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(um_h16, w);
+#endif
 }
-// The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
+// The block's w_up rows (16 columns x 4 streams x all LR k) are staged in LDS once; each wave streams its own 16
 // tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
 __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
                                                        const float* __restrict__ R, const float* __restrict__ rs,
@@ -3152,8 +3235,6 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
                                                        int64_t T) {
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
-    // blocks ordered column-tile fastest: the blocks in flight share a token tile, so the epilogue's R reads run
-    // along rows (token-tile fastest scattered them over 512 rows x 40 KB per block: 28 ms instead of 3.7 at 8K)
     const int64_t t0 = (int64_t) blockIdx.y * UM_T + 16 * wave;
     const int d0 = blockIdx.x * UM_D;
     const bool f16 = g_act_f16 != 0;   // uniform: the FP16 prompt path
@@ -3173,28 +3254,29 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
     if (t0 >= T) return;
     const int64_t ta = t0 + l16 < T ? t0 + l16 : T - 1;
     const uint16_t* arow = lo16 + ta * LR;
+    const int ks_off = UM_KOFF(hi);
     um_f8 acc[HC];
 #pragma unroll
     for (int c = 0; c < HC; ++c) acc[c] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     if (f16) {
 #pragma unroll
         for (int ks = 0; ks < LR; ks += 16) {
-            const um_h16 a = um_frag_h(arow + ks);
+            const um_h16 a = um_frag_h(arow + ks + ks_off);
 #pragma unroll
-            for (int c = 0; c < HC; ++c) acc[c] = um_wmma_h(a, um_frag_h(&sB[c * UM_D + l16][ks]), acc[c]);
+            for (int c = 0; c < HC; ++c) acc[c] = um_wmma_h(a, um_frag_h(&sB[c * UM_D + l16][ks + ks_off]), acc[c]);
         }
     } else {
 #pragma unroll
         for (int ks = 0; ks < LR; ks += 16) {
-            const um_b16 a = um_frag(arow + ks);
+            const um_b16 a = um_frag(arow + ks + ks_off);
 #pragma unroll
-            for (int c = 0; c < HC; ++c) acc[c] = um_wmma(a, um_frag(&sB[c * UM_D + l16][ks]), acc[c]);
+            for (int c = 0; c < HC; ++c) acc[c] = um_wmma(a, um_frag(&sB[c * UM_D + l16][ks + ks_off]), acc[c]);
         }
     }
     const int d = d0 + l16;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int64_t t = t0 + 2 * i + hi;
+        const int64_t t = t0 + UM_ROW(i, hi);
         if (t >= T) continue;
         float s = 0.0f;
 #pragma unroll
@@ -3573,11 +3655,14 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     static strata::core::PerDeviceFlag<> gfx11_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
-    const bool gfx11 = gfx11_dev.get(dev, [](int d) {
+    if constexpr ((N % UM_D) != 0 || (LR % 16) != 0) return false;
+    const bool wmma_ok = gfx11_dev.get(dev, [](int d) {
         cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+               (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+                strata::kernels::gfx_arch_is_gfx12(p.gcnArchName));
     });
-    if (!gfx11 || T <= 0) return false;
+    if (!wmma_ok || T <= 0) return false;
     gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
         lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
@@ -3610,13 +3695,20 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 #endif
 }
 bool pf_fuse_combine_write_on() {
-#if defined(__HIPCC__)
-    return false;
-#else
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
         return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
+#if defined(__HIPCC__)
+    if (env >= 0) return env != 0;
+    static strata::core::PerDeviceFlag<> gfx12_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    return gfx12_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+    });
+#else
     return env >= 0 ? (env != 0) : is_desktop_sm120();
 #endif
 }
@@ -3624,7 +3716,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     if (T <= 0) return;
     const int64_t eff_ldx = ldx ? ldx : D;
-#if !defined(__HIPCC__)
     if constexpr ((N & 3) == 0) {
         if (pf_fuse_combine_write_on() && T >= 64 && (eff_ldx & 3) == 0 &&
             (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0 &&
@@ -3637,7 +3728,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
             return;
         }
     }
-#endif
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo, eff_ldx,
                                                                                     f16img ? 1 : 0);
@@ -3646,11 +3736,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
                              int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) bo; (void) inj; (void) inj_ld; (void) w_norm_next; (void) w_inj_next; (void) eps;
-    (void) rs; (void) xn16; (void) inj_next_out; (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-#else
     if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -3661,18 +3746,11 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
         eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
     check("gr_write_norm_rs_inject");
     return true;
-#endif
 }
 bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx;
-    (void) f16img;
-    return false;
-#else
     if (T <= 0) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -3684,19 +3762,12 @@ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot
         eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
     check("gr_combine_f32_write_norm_rs");
     return true;
-#endif
 }
 bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
-    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-#else
     if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -3708,14 +3779,80 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
         eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
     check("gr_combine_f32_write_norm_rs_inject");
     return true;
-#endif
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    if (T <= 0) return;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) == 0) {
+        if (pf_fuse_combine_write_on() && T >= 64 && v_l != nullptr && s_l != nullptr && on != nullptr &&
+            (eff_ldx & 3) == 0 &&
+            (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next | (uintptr_t) v_l) & 15u) == 0 &&
+            (((uintptr_t) xn16) & 7u) == 0 &&
+            (xn16_lo == nullptr || (((uintptr_t) xn16_lo) & 7u) == 0)) {
+            gr_write_norm_rs_tok_kernel<false, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next, nullptr,
+                eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0, v_l, s_l, on, mode);
+            check("gr_write_cvec_norm_rs_tok");
+            return;
+        }
+    }
     gr_write_cvec_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(
-        R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
+        R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, eff_ldx, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");
+}
+bool gr_write_cvec_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
+                                  const float* s_l, const int* on, int mode, const float* w_norm_next,
+                                  const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16,
+                                  float* inj_next_out, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
+                                  bool f16img) {
+    if (T <= 0 || !v_l || !s_l || !on || !w_inj_next || !inj_next_out || f16img || xn16_lo != nullptr) return false;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) != 0) return false;
+    if ((eff_ldx & 3) != 0 ||
+        (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next | (uintptr_t) v_l) & 15u) != 0 ||
+        (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
+    gr_write_norm_rs_tok_kernel<true, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next, w_inj_next,
+        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0, v_l, s_l, on, mode);
+    check("gr_write_cvec_norm_rs_inject");
+    return true;
+}
+bool gr_combine_f32_write_cvec_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                       const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                       const float* v_l, const float* s_l, const int* on, int mode,
+                                       const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                                       void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    if (T <= 0 || !v_l || !s_l || !on) return false;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) != 0) return false;
+    if ((eff_ldx & 3) != 0 ||
+        (((uintptr_t) R | (uintptr_t) Dm | (uintptr_t) shared | (uintptr_t) w_norm_next | (uintptr_t) v_l) & 15u) != 0 ||
+        (((uintptr_t) xn16) & 7u) != 0 || (xn16_lo != nullptr && (((uintptr_t) xn16_lo) & 7u) != 0)) return false;
+    gr_write_norm_rs_tok_kernel<false, true, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
+        eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0, v_l, s_l, on, mode);
+    check("gr_combine_f32_write_cvec_norm_rs");
+    return true;
+}
+bool gr_combine_f32_write_cvec_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                              const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                              const float* v_l, const float* s_l, const int* on, int mode,
+                                              const float* w_norm_next, const uint16_t* w_inj_next, float eps,
+                                              float* rs, uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                              uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    if (T <= 0 || !v_l || !s_l || !on || !w_inj_next || !inj_next_out || f16img || xn16_lo != nullptr) return false;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) != 0) return false;
+    if ((eff_ldx & 3) != 0 ||
+        (((uintptr_t) R | (uintptr_t) Dm | (uintptr_t) shared | (uintptr_t) w_norm_next | (uintptr_t) v_l) & 15u) != 0 ||
+        (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
+    gr_write_norm_rs_tok_kernel<true, true, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
+        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0, v_l, s_l, on, mode);
+    check("gr_combine_f32_write_cvec_norm_rs_inject");
+    return true;
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     if (T <= 0) return;

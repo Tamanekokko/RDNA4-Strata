@@ -1038,11 +1038,15 @@ inline bool pf_sg_dot() {
 // STRATA_PF_FUSE_INJECT (CUDA opt-in =1, =2 live parity check vs bf16_proj, default 0): fuse next half's HC inject
 // dot product (xn16 @ wi^T) into gr_write_norm_rs_tok_kernel, skipping the separate bf16_proj GEMM over xn16.
 inline int pf_fuse_inject_mode() {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     static const int mode = [] {
         const char* e = std::getenv("STRATA_PF_FUSE_INJECT");
-        if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0;
-        return e[0] == '2' ? 2 : 1;
+        if (e != nullptr && e[0] != '\0') return e[0] == '0' ? 0 : (e[0] == '2' ? 2 : 1);
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+        return strata::kernels::qsa_prompt_attn_matrix_cores_gfx12() ? 1 : 0;
+#else
+        return 0;
+#endif
     }();
     return mode;
 #else
@@ -1050,7 +1054,15 @@ inline int pf_fuse_inject_mode() {
 #endif
 }
 inline bool hc_upmix() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_HC_UPMIX");
+        if (e != nullptr && e[0] != '\0') return e[0] == '1';
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+        return strata::kernels::qsa_prompt_attn_matrix_cores_gfx12();
+#else
+        return false;
+#endif
+    }();
     return v;
 }
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
@@ -5536,7 +5548,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
 #endif
             for (int half = 0; half < 2; ++half) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 bool moe_combine_deferred = false;
 #endif
                 if (kva_moe_only && half == 1) {
@@ -5648,7 +5660,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
                     if (!bf16_proj(m.gemm, wi, m.xn16, inj_alt, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                     std::vector<float> got((size_t) T * HC), ref((size_t) T * HC);
@@ -8571,7 +8583,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
                     const bool row_sd_on = use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off;
                     bool combine_deferred = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     {
 #ifdef STRATA_WITH_LOOP
                         const bool next_ex_m = (sidx + 1 < loop_plan.size());
@@ -8585,7 +8597,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool dual_coda_m = false;
 #endif
                         const bool steered_m = strata::kernels::cvec().covers(l);
-                        const bool fuse_m = !gr_unfused() && !loop_mat_m && next_ex_m && !(nl_m == 1 && ple_on) && !steered_m;
+                        const float *cv_dm = nullptr, *cv_sm = nullptr;
+                        const int* cv_onm = nullptr;
+                        const bool cv_fused_m = steered_m && cvec_fuse() && !gr_unfused() && next_ex_m &&
+                                                !(nl_m == 1 && ple_on) &&
+                                                strata::kernels::cvec().n_embd == N && strata::kernels::cvec().hc == HC &&
+                                                strata::kernels::cvec_tables(&cv_dm, &cv_sm, &cv_onm);
+                        const bool fuse_m = !gr_unfused() && !loop_mat_m && next_ex_m && !(nl_m == 1 && ple_on) &&
+                                            (!steered_m || cv_fused_m);
                         auto ranges_overlap = [](const void* a, size_t asz, const void* b, size_t bsz) -> bool {
                             if (!a || !b || asz == 0 || bsz == 0) return false;
                             const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
@@ -8648,7 +8667,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "strata dbg: layer %lld: non-finite shared %lld sg %lld w %lld\n", (long long) l, (long long) bsh, (long long) bsg, (long long) bw);
                         }
                     }
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     moe_combine_deferred = combine_deferred;
 #endif
                 }
@@ -8688,15 +8707,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
 #endif
                 const core::WeightRef* wnn = nullptr;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 const core::WeightRef* win = nullptr;
 #endif
                 if (fuse) {
                     const core::LayerView vn(*m.wt, nl);
                     wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
                     if (!wnn) return false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                    if (!cv_fused && !m.xn16_lo && !xf16 && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && inj_alt != nullptr) {
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (!m.xn16_lo && !xf16 && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && inj_alt != nullptr) {
                         const core::WeightRef* cand = need(vn, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err);
                         if (!cand) return false;
                         if (cand->kind == core::WeightKind::Bf16InF32 && cand->data && cand->q8_scale == nullptr &&
@@ -8738,14 +8757,46 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::memcmp(a.data(), b.data(), a.size() * 4) ? "DIFFERS" : "identical",
                                      std::memcmp(ra.data(), rb.data(), ra.size() * 4) ? "DIFFERS" : "identical",
                                      std::memcmp(xa.data(), xb.data(), xa.size() * 2) ? "DIFFERS" : "identical");
-                    } else
-                    gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
-                                          strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
-                                          T, m.cs, m.xn16_lo, ldx, xf16);
+                    } else {
+                        bool cwrote = false;
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (half == 1 && moe_combine_deferred) {
+                            if (win) {
+                                cwrote = gr_combine_f32_write_cvec_norm_rs_inject(
+                                    m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC, cv_dir + l * N,
+                                    cv_s + l, cv_on, strata::kernels::cvec().mode, (const float*) wnn->data,
+                                    (const uint16_t*) win->data, EPS, m.grs, m.xn16, inj_alt, T, m.cs, m.xn16_lo,
+                                    ldx, xf16);
+                                if (cwrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                            }
+                            if (!cwrote) {
+                                cwrote = gr_combine_f32_write_cvec_norm_rs(
+                                    m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC, cv_dir + l * N,
+                                    cv_s + l, cv_on, strata::kernels::cvec().mode, (const float*) wnn->data, EPS,
+                                    m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                            }
+                            if (!cwrote) {
+                                moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                            }
+                        } else if (win) {
+                            cwrote = gr_write_cvec_norm_rs_inject(
+                                m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
+                                strata::kernels::cvec().mode, (const float*) wnn->data,
+                                (const uint16_t*) win->data, EPS, m.grs, m.xn16, inj_alt, T, m.cs, m.xn16_lo,
+                                ldx, xf16);
+                            if (cwrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                        }
+#endif
+                        if (!cwrote) {
+                            gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
+                                                  strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs,
+                                                  m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                        }
+                    }
                     normed = true;
                 } else if (wnn) {
                     bool wrote = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (half == 1 && moe_combine_deferred) {
                         if (win) {
                             wrote = gr_combine_f32_write_norm_rs_inject(

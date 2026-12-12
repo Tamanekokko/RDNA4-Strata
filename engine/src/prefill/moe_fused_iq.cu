@@ -4599,7 +4599,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         // STRATA_PF_KQ_OCC=1 (a trial switch, off by default, HIP only): the K-quant kernels too (Q4_K / Q5_K gate/up, Q5_1 down) take the
         // occupancy launch above (the H tile on the weight buffers, occ_blocks per WGP; the VGPR cap only where nw_capped says so).
         static const bool kq_occ = [] { const char* v = std::getenv("STRATA_PF_KQ_OCC"); return v != nullptr && v[0] == '1'; }();
-        static const bool q8gu_occ = [] { const char* v = std::getenv("STRATA_PF_Q8GU_OCC"); return v != nullptr && v[0] == '1'; }();
+        static const int q8gu_env = [] { const char* v = std::getenv("STRATA_PF_Q8GU_OCC"); return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1; }();
+        const bool q8gu_occ = q8gu_env >= 0 ? (q8gu_env != 0) : d.w12;
         const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0 ||
                             (q8gu_occ && g.gu_type == T_Q8_0) ||
