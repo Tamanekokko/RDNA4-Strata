@@ -30,9 +30,56 @@ This repository packages a dual-geometry unified single binary (`q4_lite` for `Q
 - **Prefill attention & MoE (`engine/src/kernels/cuda/qsa_prompt_attn.cu`, `engine/src/prefill/moe_fused_iq.cu`, `prefill.cpp`, `kernels.cu`)**: `gfx12` WMMA `k8v4` prompt attention (`STRATA_HIP_WMMA`), HIP `iq_down_format` fused MoE prefill, `STRATA_PF_Q8GU_OCC` enabled on `gfx12`, HIP-ported `gr_upmix_kernel`, and fused `gr_write_norm_rs_tok_kernel` (`combine + write + cvec + norm_rs + inject`).
 - **P2P CPU-share guard (`engine/src/program/generate.cpp`)**: disables `serve_share_layout` / `arm_cpu_share` when `--peer-device >= 1` so multi-GPU P2P prefill does not inflate `stream_all_min` from `512` to `2304`.
 
-### 5. Loader & Serving Extensions
+### 5. Loader, Safety & Serving Extensions
 - **Dense/MTP fused tensor support (`engine/src/core/native_dense.cpp`, `mtp.cpp`)**: handles `.attn_qkv_gate.weight`, `.hc_*_down_inject.weight`, and MTP tail tensors.
 - **`ScriptGuard` v2 (`engine/src/core/script_guard.cpp`, `terminal/serve/script_guard.py`, `terminal/serve/server.py`)**: code-block-aware token script filtering and streaming rewind support.
+- **Conversation cache OOM protection (upstream PR #9703, `engine/include/strata/core/conversation_cache.hpp`, `conversation_spill.hpp`)**: finishes new entry allocation before evicting or replacing existing snapshots in `ConversationCache::put()`, preventing snapshot loss on `std::bad_alloc`.
+
+### 6. Cherry-Picked Upstream RDNA / HIP Kernels
+- **Wave32 IQ2/IQ3 expert decode kernels (upstream PR #9510, enabled by `-DSTRATA_HIP_WAVE32_KERNELS=ON`, set in `build_x870_unified.sh`)**: `v_perm_b32` carry-free sign negation (`iq_sign_negate4`), 24-bit scale multiplies (`iq_mul24`), DPP warp/subwarp reductions, `iq_sync_lds_w32`, and reduced-LDS `EdGrid<18>` / `EdGrid<21>`.
+- **Opt-in runtime env vars (default OFF)**:
+  - `STRATA_GRID_PAD=1` (upstream PR #2492): pads matvec grids to avoid RDNA4 wave-slot fill stalls (0-ULP).
+  - `STRATA_HIP_MMVQ_IL=1` (upstream PR #9686): enables Wave32 `native_mmvq_il` interleaved MMVQ kernels on HIP.
+  - `STRATA_SELECT_F16=1|2` (upstream PR #9531): 1-part (`=1`) or 2-part (`=2`) FP16 WMMA QSA block scorer on HIP (`=0` keeps the 6-WMMA BF16 scorer).
+
+---
+
+## Qwen4-35B-A3B Uncensoring (Refusal-Direction Control Vector)
+
+Instead of modifying or repacking model weights, `Qwen4-35B-A3B` refusal behavior can be removed at inference time using a unit-norm **refusal-direction projection control vector** (`--cvec-mode project`). This uses **negligible extra VRAM** (sub-MB), works across quantizations without per-quant retraining (`Q8_0`, `GSQ-RCO-IQ3_XXS`, etc.), and preserves thinking mode and general reasoning capability.
+
+### 1. Download and Verify the Control Vector
+
+Use the `Qwen4-35B-A3B` refusal projection vector from [Cudecnik/Qwen4-35B-A3B-steering-matrix](https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix):
+
+```bash
+mkdir -p data/experimental-speed-projection
+curl -fSL -o data/experimental-speed-projection/Qwen4-35B-A3B-cudecnik-refusal-projection.unit.gguf \
+  https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix/resolve/main/vectors/qwen4-35b-a3b/refusal/refusal-projection.unit.gguf
+
+echo "8ad44757d0af45c66f5cf76a94a5b6784e086c151b9f62c04171220e26e6f516  data/experimental-speed-projection/Qwen4-35B-A3B-cudecnik-refusal-projection.unit.gguf" | sha256sum -c -
+```
+
+### 2. Enable via Launch Flags (or Config JSON `"args"`)
+
+Pass the following flags to `strata --serve` (or append each token as a separate element to `"args"` in your serve config JSON, e.g., `"--control-vector-layer-range", "12", "29"`):
+
+```text
+--control-vector-scaled /path/to/data/experimental-speed-projection/Qwen4-35B-A3B-cudecnik-refusal-projection.unit.gguf:1.0
+--control-vector-layer-range 12 29
+--cvec-mode project
+--cvec-dir per-layer
+```
+
+Verify in the engine startup log that the 18 middle layers (`12..29`) are steered:
+
+```text
+strata generate: control vector mode = project, dir = per-layer, layers 12..29 (18 steered)
+```
+
+- **Per-request bypass**: When serving through `terminal/serve/server.py`, pass `"experimental_speed_projection": false` in the `/v1/chat/completions` JSON payload to temporarily disable the projection for that request.
+- **Note for `Qwen3.8-Flash-Next`**: `Qwen3.8-Flash-Next` uses its own 48-layer vector (`Qwen3.8-Flash-Next-experimental-speed-projection.gguf`) with `--control-vector-layer-range 4 44`. Do not mix vectors across model families.
+- **Verification & note**: Tested on 6 security-domain prompts (`think=True`, `max_tokens=1536`) on `2× RX 9060 XT`: refusals dropped from `5/6 -> 0/6` (`GSQ-RCO-IQ3_XXS`) and `6/6 -> 0/6` (`Q8_0`) with arithmetic and technical answers intact. Removing refusal directions disables a safety behavior; review upstream's `refusal.json` notes and use responsibly.
 
 ---
 
