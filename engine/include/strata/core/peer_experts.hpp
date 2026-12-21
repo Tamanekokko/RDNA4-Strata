@@ -108,8 +108,10 @@ public:
     bool signaled_target_flag() const { return signaled_target_flag_; }
     bool bind_verifier_buffers(int par, volatile uint32_t* h_seq, volatile uint32_t* h_flag,
                                const float* h_x, const int32_t* h_ids, float* h_ymiss);
-    bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
+    bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1, float* p2p_parts_dev = nullptr);    bool autonomous() const { return autonomous_; }
     void set_autonomous(bool on) { autonomous_ = on; }
+    bool autonomous_hybrid() const { return autonomous_hybrid_; }
+    void set_autonomous_hybrid(bool on) { autonomous_hybrid_ = on; }
     double gib() const { return cache_.gib(); }
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
@@ -157,6 +159,17 @@ private:
     bool signaled_target_flag_ = false;
     uint32_t seq_ = 0;
     bool autonomous_ = false;
+    bool autonomous_hybrid_ = false;
+    struct WinGraphEntry {
+        int par = 0;
+        int64_t lb = 0, le = 0;
+        int T = 0, k = 0;
+        uint32_t want = 0;
+        int G = 1;
+        float* dst = nullptr;
+        void* exec = nullptr;
+    };
+    std::vector<WinGraphEntry> win_graphs_;
     uint32_t* d_seq_[2] = {nullptr, nullptr};
     uint32_t* d_target_flag_p_[2] = {nullptr, nullptr};
     const float* d_m_x_[2] = {nullptr, nullptr};

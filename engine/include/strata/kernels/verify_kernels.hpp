@@ -233,6 +233,11 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
+/// Fused resident_hits_plan + doorbell_publish_res (`STRATA_FUSE_PLAN_BELL`):
+void resident_hits_plan_doorbell(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                                 const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                 int32_t* plan, long long capx, const float* x, int64_t x_floats, float* x_out,
+                                 int32_t* ids_out, uint32_t* d_seq, uint32_t seq_val, void* stream);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.

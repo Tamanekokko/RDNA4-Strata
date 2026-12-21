@@ -16,6 +16,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import hipblaslt_tuning
 
+from serve import script_guard
 from serve.server_parts.base import LOOPBACK_NAMES
 
 
@@ -330,7 +331,19 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
 
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection")
+               "experimental_speed_projection", "script_guard")
+
+
+def script_guard_name(value) -> str:
+    if not isinstance(value, dict):
+        return "off"
+    parts = [value["lang"]]
+    if not value["allow_context"]:
+        parts.append("allow_context: false")
+    soft = value.get("soft_bias")
+    if soft is not None and soft != script_guard.default_soft_bias(value["lang"]):
+        parts.append(f"soft_bias: {soft}")
+    return ", ".join(parts)
 
 
 def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
@@ -409,6 +422,8 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise ValueError("experimental_speed_projection: true or false")
+        elif key == "script_guard":
+            value = script_guard.parse(value)
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p") else value
@@ -645,6 +660,8 @@ def check_request_sampling(req) -> None:
     lct = (req or {}).get("loop_cd_thinking")
     if lct is not None and not isinstance(lct, bool):
         raise ValueError("loop_cd_thinking: true or false")
+    if (req or {}).get("script_guard") is not None:
+        req["script_guard"] = script_guard.parse(req["script_guard"])
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

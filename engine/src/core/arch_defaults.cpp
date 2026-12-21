@@ -421,6 +421,51 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             }
         }
     }
+    if (strata::kernels::gfx_arch_is_gfx12(gcn_arch)) {
+        const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
+        if (!(off12 != nullptr && off12[0] == '0')) {
+            // Strata-q4-par: RDNA4 (gfx12) IQ3_S + parallel-execution defaults (explicit env overrides win)
+            static const std::pair<const char*, const char*> kQ4ParGfx12[] = {
+                {"STRATA_Q4_OPT", "1"},
+                {"STRATA_ROUTE_WIN", "1"},
+                {"STRATA_G12_SUB16", "1"},
+                {"STRATA_DOWN_SUB8_16", "1"},
+                {"STRATA_DOWN_RB128", "1"},
+                {"STRATA_RDNA_R2", "1"},
+                {"STRATA_HC_Q8_RDNA4", "1"},
+                {"STRATA_GR_DOWN_RDNA4", "1"},
+                {"STRATA_GR_DOWN_RPW", "4"},
+                {"STRATA_HIP_BATCH_WIDE", "1"},
+                {"STRATA_RDNA_Q6K", "1"},
+                {"STRATA_RDNA_KQ_ALL", "1"},
+                {"STRATA_MEGAKERNEL", "1"},
+            };
+            std::vector<std::string> q4p;
+            for (const auto& kv : kQ4ParGfx12) {
+                if (std::getenv(kv.first) != nullptr) continue;
+                set_default({kv.first, kv.second});
+                q4p.push_back(kv.first);
+            }
+            if (!q4p.empty()) {
+                std::fprintf(stderr, "strata: gfx12 (RDNA4 q4-par): %zu IQ3_S/parallel kernel switches on by default:", q4p.size());
+                for (const auto& k : q4p) std::fprintf(stderr, " %s", k.c_str() + 7);
+                std::fprintf(stderr, "\n");
+            }
+            if (batch_slots >= 2) {
+                std::vector<std::string> par12;
+                for (const auto& kv : parallel_stack_table()) {
+                    if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                    set_default(kv);
+                    par12.push_back(kv.first);
+                }
+                if (!par12.empty()) {
+                    std::fprintf(stderr, "strata: gfx12 (RDNA4 q4-par): parallel-request stack on for %d batch slots:", batch_slots);
+                    for (const auto& k : par12) std::fprintf(stderr, " %s", k.c_str() + 7);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
+    }
     {   // gfx12 extras kept apart from the table (gfx12_extra.hpp); not counted in the returned list
         std::vector<std::string> extra;
         for (const auto& kv : gfx12_exact_extra_env(gcn_arch)) {

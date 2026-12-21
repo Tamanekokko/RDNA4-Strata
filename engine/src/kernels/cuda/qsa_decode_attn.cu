@@ -710,7 +710,7 @@ __global__ void __launch_bounds__(HD) attn_merge_splits_slots64_r97_kernel(
 #endif
 
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
-template <int KV_MODE>
+template <int KV_MODE, bool LANE_CELL = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q, QsaAttnPoolsRows rows,
                                                                   const int32_t* ids,
                                                                   const int32_t* step, int n_kv_heads,
@@ -719,8 +719,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q
                                                                   float* part_m,
                                                                   float* part_l, int n_chunks, int cap,
                                                                   long long scratch_stride) {
-    attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
-                                                  part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                                      part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
 #if !defined(__HIPCC__)
@@ -2233,10 +2233,11 @@ bool pre75_attn() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
 #if defined(__HIPCC__)
-    if (cc[dev] == 0) {   // 2: gfx103x, 1: another card
+    if (cc[dev] == 0) {   // 2: gfx103x / gfx12, 1: another card
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-        cc[dev] = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ? 2 : 1;
+        cc[dev] = (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ||
+                   std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) ? 2 : 1;
     }
     return env == 1 || cc[dev] == 2 || (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_DPP", true));
 #else
@@ -2272,6 +2273,9 @@ bool pre75_slots_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
         if (v != nullptr) return std::atoi(v) != 0;
+#if defined(__HIPCC__)
+        if (pre75_attn()) return true;
+#endif
         const char* b = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
         if (b != nullptr && std::atoi(b) != 0) return true;
         const char* w = std::getenv("STRATA_QSA_ATTN_BATCH64");
@@ -2283,12 +2287,22 @@ bool pre75_slots_on() {
 #endif
 
 // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
+// On HIP gfx12, pre75_attn() (DPP butterfly) is faster and avoids the 2048 B scratch spill on q4_lite (G=8),
+// so lane_cell_attn() only activates when pre75 is explicitly off (STRATA_ATTN_PRE75=0) or forced (=2).
 bool lane_cell_attn() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_LANECELL", false))
         return false;
 #endif
-    static const bool on = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ATTN_LANECELL");
+        if (!v) return false;
+#if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT)
+        if (v[0] == '2') return true;
+        if (pre75_attn()) return false;
+#endif
+        return v[0] == '1';
+    }();
     return on;
 }
 
@@ -2304,7 +2318,12 @@ int attn_merge_v2() {
         const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
+#if defined(__HIPCC__)
+    if (env >= 0) return env;
+    return pre75_attn() ? 1 : 0;
+#else
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
+#endif
 }
 
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
@@ -2753,14 +2772,26 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     cudaStream_t st = (cudaStream_t) stream;
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
-    static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
-    bool per_row = lane_cell_rows;
+    const bool lane_cell_rows = lane_cell_attn();
+    static const int rows_lc_mode = [] {
+        const char* v = std::getenv("STRATA_ATTN_ROWS_LC");
+#if defined(__HIPCC__)
+        // Default on HIP (q4par): 0 = batched warp-coalesced for n_q>1 (fastest at batch=8), LC for n_q==1.
+        // STRATA_ATTN_ROWS_LC=1 forces LC in batched rows; =-1 restores legacy per-row fallback.
+        if (!v || v[0] == '\0') return 0;
+        return std::atoi(v);
+#else
+        return (v && v[0] == '1') ? 1 : -1;
+#endif
+    }();
+    const bool use_lc_rows = lane_cell_rows && (rows_lc_mode > 0 || (rows_lc_mode == 0 && n_q == 1));
+    bool per_row = lane_cell_rows && (rows_lc_mode < 0);
     for (int64_t r = 0; !per_row && r < n_q; ++r) {
         if (!rows.p[r].page_table || attn_kv_mode(rows.p[r]) != kv_mode) per_row = true;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = false;
-    if (!per_row && pre75_attn()) {
+    if (!per_row && !use_lc_rows && pre75_attn()) {
         if (pre75_slots_on()) use_pre75 = true;
         else per_row = true;
     }
@@ -2793,8 +2824,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     } else
 #endif
     {
-#define STRATA_ATTN_ROWS(M) launch_pdl(attn_chunk_rows_kernel<M>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, \
-        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS(M) do { if (use_lc_rows) launch_pdl(attn_chunk_rows_kernel<M, true>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_rows_kernel<M, false>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
         if (kv_mode == 3) STRATA_ATTN_ROWS(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
         else if (kv_mode == 1) STRATA_ATTN_ROWS(1);

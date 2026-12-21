@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/script_guard.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -120,6 +121,7 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/tp2_p2p.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
@@ -2912,11 +2914,16 @@ public:
     /// The bytes of the kept checkpoints (idle memory), and giving them back to the system, newest first
     size_t idle_bytes() const { std::lock_guard<std::mutex> lk(mu_); size_t n = 0; for (const ConvCheckpoint& c : free_) n += c.bytes(); return n; }
     size_t shrink(size_t want) {
-        std::vector<ConvCheckpoint> out;   // freed outside the lock
         size_t given = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            while (!free_.empty() && given < want) { given += free_.back().bytes(); out.push_back(std::move(free_.back())); free_.pop_back(); }
+        while (given < want) {
+            ConvCheckpoint drop;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (free_.empty()) break;
+                given += free_.back().bytes();
+                drop = std::move(free_.back());
+                free_.pop_back();
+            }  // release this checkpoint's buffers outside the lock, without a temporary vector
         }
         return given;
     }
@@ -3985,7 +3992,16 @@ std::atomic<bool> g_prompt_stop_req{false};
 // expert on neither is computed by nobody, so its rows would be stale or zero and the answer would differ; LOSSY accepts that).
 // Otherwise one log line and the normal peer path.
 void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
-    if (!peer.valid() || !peer.autonomous()) return;
+    if (!peer.valid()) return;
+    if (peer.autonomous_hybrid()) {
+        if (adapt_overlap()) {
+            peer.set_autonomous_hybrid(false);
+            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_HYBRID is off with STRATA_ADAPT_OVERLAP=1\n");
+        } else {
+            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_HYBRID=1: GPU1 autonomous P2P peer active alongside CPU fallback\n");
+        }
+    }
+    if (!peer.autonomous()) return;
     const auto env_on = [](const char* name) { const char* e = std::getenv(name); return e != nullptr && std::atoi(e) != 0; };
     bool sm120 = false;
 #if !defined(STRATA_USE_HIP)
@@ -4058,7 +4074,9 @@ static bool g_deterministic = false;
 // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 static bool g_repeatable = false;
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(STRATA_EMBEDDED_SHARED_MAIN)
+extern "C" __attribute__((visibility("default"))) int strata_engine_main(int argc, char** argv) {
+#elif defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
 int main(int argc, char** argv) {
@@ -6961,6 +6979,36 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::env_enabled() && std::getenv("STRATA_TP2_DENSE")) {
+            if (!native_dense.mirror_peer_tp2(wt, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without dense TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::gdn_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_gdn_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without GDN TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::shared_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_shared_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without Shared Expert TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::hc_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_hc_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without HC TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::qsa_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_qsa_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without QSA TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
     }
     mem_mark("the native dense projections");   // ONE-ENG VRAM census (STRATA_TRACE=1)
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1: THE TRIM.  CUDA0 holds the whole dense set now; every later card is about to load a copy of it (3.5 GiB for IQ3_S), which on a
@@ -10196,7 +10244,9 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
+        const bool want_tp2 = (o.peer_device >= 1 && strata::core::Tp2P2p::env_enabled());
+        if (!(want_tp2 ? native_head.load_tp2(o.native_head_shards, g.n_embd, n_vocab, o.peer_device, err)
+                       : native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device))) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
         }
@@ -12539,7 +12589,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto tp0 = Clock::now();
-        if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
+        const int tp2_extra_res = strata::core::Tp2P2p::env_enabled() ? 640 : 0;
+        if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib + tp2_extra_res, o.peer_slots,
                        err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -14497,12 +14548,12 @@ int main(int argc, char** argv) {
 #else
     constexpr bool serve_share_cuda_build = true;
 #endif
-    const bool serve_share_layout = strata::prefill::share_rules::default_share_layout(
+    const bool serve_share_layout = o.peer_device < 0 && strata::prefill::share_rules::default_share_layout(
         (int) stages.size(), multi_gpu,
         strata::prefill::share_rules::split_share_env_of(std::getenv("STRATA_SPLIT_CPU_SHARE")),
         serve_share_cuda_build);
     if (o.serve) {
-        if (stages.empty() && !multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
+        if (stages.empty() && !multi_gpu && o.peer_device < 0 && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
             strata::prefill::Prefill::set_card_expert_share(
                 (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert),
                 xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0,
@@ -16429,9 +16480,9 @@ int main(int argc, char** argv) {
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+            peer.bind_verifier_buffers(0, ver.h_seq(), peer.autonomous_hybrid() ? ver.h_flag() + 3 : ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
             if (pipe) {
-                peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
+                peer.bind_verifier_buffers(1, ver_b.h_seq(), peer.autonomous_hybrid() ? ver_b.h_flag() + 3 : ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
             }
         }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -18182,11 +18233,17 @@ int main(int argc, char** argv) {
 #endif
         const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
                                                : (fetch_off == nullptr);
-        if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+        const char* p2p_sc = std::getenv("STRATA_P2P_DECODE_SCATTER");
+        const bool p2p_scatter_on = p2p_sc != nullptr && p2p_sc[0] != '\0' && p2p_sc[0] != '0';
+        const bool dev_hits_ok = d_res != nullptr && xcache.slots() > 0 && !o.spec_split && !multi_gpu && stages.empty() &&
+                                 !remote_opt && drive.d.remote_count == 0 && !o.adapt_async &&
+                                 o.pipeline_windows == 0 && o.batch == 0 && !p2p_scatter_on;
+        if ((dev_hits_ok || no_pcie_ok) && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                                     "(--pcie-frac 0: no plan/PCIe flag waits%s)\n",
+                             peer.valid() ? ", peer GPU active" : "");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -19509,9 +19566,9 @@ int main(int argc, char** argv) {
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d "
 #ifdef STRATA_WITH_LOOP
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s script_table=%d engine=" STRATA_VERSION "\n",
 #else
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s script_table=%d engine=" STRATA_VERSION "\n",
 #endif
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -19535,9 +19592,10 @@ int main(int argc, char** argv) {
                                        " batch_groups=" + std::to_string(o.batch_groups) +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
-                        loop_info_s.c_str());
+                        loop_info_s.c_str(), o.batch == 0 ? 2 : 0);
 #else
-                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
+                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
+                        o.batch == 0 ? 2 : 0);
 #endif
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
@@ -24099,6 +24157,8 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+            std::string req_script, req_script_allow, req_script_pending;
+            bool req_script_code = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
@@ -24162,6 +24222,10 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    else if (key == "script_table") req_script = tok.substr(eq + 1);
+                    else if (key == "script_allow") req_script_allow = tok.substr(eq + 1);
+                    else if (key == "script_pending") req_script_pending = tok.substr(eq + 1);
+                    else if (key == "script_code") req_script_code = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
 #ifdef STRATA_WITH_LOOP
@@ -24252,6 +24316,19 @@ int main(int argc, char** argv) {
             if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
+            }
+            static strata::core::ScriptGuard script;
+            script.stop();
+            std::vector<float> req_user_bias;
+            if (!req_script.empty()) {
+                if (o.batch > 0) { std::printf("ERR script_table: continuous batching is not supported\n"); continue; }
+                std::string sg_err;
+                if (!script.start(req_script, req_script_allow, req_script_pending, (int) n_vocab, sg_err, req_script_code)) {
+                    std::printf("ERR %s\n", sg_err.c_str());
+                    continue;
+                }
+                req_user_bias = req_bias;
+                script.apply_bans(req_bias, (int) n_vocab);
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
@@ -27484,6 +27561,12 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            auto refresh_script_bias = [&]() -> bool {
+                if (!script.consume_code_toggle()) return true;
+                req_bias = req_user_bias;
+                script.apply_bans(req_bias, (int) n_vocab);
+                return ver.set_logit_bias(req_bias, err) && (!pipe || ver_b.set_logit_bias(req_bias, err));
+            };
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -29004,8 +29087,10 @@ int main(int argc, char** argv) {
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
+                        script.commit(outp.data() + i, 1);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
+                    if (!refresh_script_bias()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     std::fflush(stdout);
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
@@ -30668,6 +30753,7 @@ int main(int argc, char** argv) {
                         if (emit_n_gpu < 64) emit_toks_gpu[emit_n_gpu++] = outv[(size_t) i];
                     }
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                    script.commit(outv.data() + i, 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -30675,6 +30761,7 @@ int main(int argc, char** argv) {
                     srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, srv_gpu_sam_stream);
                 }
 #endif
+                if (!refresh_script_bias()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
@@ -31704,11 +31791,11 @@ int main(int argc, char** argv) {
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
-    if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
+    if (!multi_gpu && o.peer_device < 0 && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
     // #1595: not by default when the cache holds every expert (nothing to take)
-    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
-        !multi_gpu && !o.no_pool && o.batch <= 0 &&
+    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && o.peer_device < 0 && !o.no_pool,
+        !multi_gpu && o.peer_device < 0 && !o.no_pool && o.batch <= 0 &&
         strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
         share_default_ok());   // H11   // before the chunk below sizes the loan
     bool kvg_started = false;   // the elastic K/V took this run's cells
@@ -32305,7 +32392,7 @@ int main(int argc, char** argv) {
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+            peer.bind_verifier_buffers(0, ver.h_seq(), peer.autonomous_hybrid() ? ver.h_flag() + 3 : ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
         }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -32438,11 +32525,16 @@ int main(int argc, char** argv) {
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
-        if (fetch_off == nullptr && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
+        const char* p2p_sc_g = std::getenv("STRATA_P2P_DECODE_SCATTER");
+        const bool p2p_scatter_g = p2p_sc_g != nullptr && p2p_sc_g[0] != '\0' && p2p_sc_g[0] != '0';
+        const bool dev_hits_ok_g = d_res != nullptr && xcache.slots() > 0 && !o.spec_split && !multi_gpu &&
+                                   drive.d.remote_count == 0 && !p2p_scatter_g;
+        if (dev_hits_ok_g && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                                     "(--pcie-frac 0: no plan/PCIe flag waits%s)\n",
+                             drive.d.peer != nullptr ? ", peer GPU active" : "");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off

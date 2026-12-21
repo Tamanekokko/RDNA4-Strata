@@ -22,6 +22,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pinned_ring.hpp"
+#include "strata/core/tp2_p2p.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -356,6 +357,15 @@ private:
     bool setup_coupled(std::string& err);
     cudaGraphExec_t round_exec_c_[2][kMtpGraphT] = {};
     cudaGraphExec_t step_exec_c_[2][kMtpGraphT] = {};
+    cudaGraphExec_t round_peer_[2][kMtpGraphT] = {};
+    cudaGraphExec_t step_peer_[2][kMtpGraphT] = {};
+    cudaGraphExec_t round_peer_c_[2][kMtpGraphT] = {};
+    cudaGraphExec_t step_peer_c_[2][kMtpGraphT] = {};
+    Tp2P2p mtp_tp2_;
+    uint8_t* dhead_peer_ = nullptr;
+    int mtp_n_out0_ = 0;
+    int mtp_n_out1_ = 0;
+    bool owns_head_logits_ = true;
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
