@@ -61,23 +61,33 @@ struct Mailbox {
     unsigned long long dbg[64][8];  // NCX_PEER_TIME: globaltimer stamps per call (seq % 64), see the kernels below
 };
 __device__ __forceinline__ unsigned long long gtimer() {
+#if defined(STRATA_USE_HIP)
+    return (unsigned long long)wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 // .acquire / .release need sm_70+ (PTX ISA); Pascal (sm_6x) falls back to volatile accesses + a system fence (nc-vast2)
 __device__ __forceinline__ uint32_t ld_acq(const uint32_t* p) {
+#if defined(STRATA_USE_HIP)
+    return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     uint32_t v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     __threadfence_system();
-#else
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-#endif
     return v;
+#else
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#endif
 }
 __device__ __forceinline__ void st_rel(uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if defined(STRATA_USE_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     __threadfence_system();
     asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #else

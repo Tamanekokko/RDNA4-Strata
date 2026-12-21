@@ -296,6 +296,41 @@ struct Dsa {
     void *kc = nullptr, *vc = nullptr;
     bf16 *ikc = nullptr;
 };
+// Runtime orthogonal projection refusal control vector (OpenUncensored rank-R basis: y -= scale * B diag(s) B^T y)
+__global__ void k_cvec_proj_bf16(bf16* __restrict__ y, const float* __restrict__ B,
+                                 const float* __restrict__ s_eff, int H, int rank) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    bf16* row = y + (size_t)t * (size_t)H;
+    __shared__ float smem[8][256];
+    __shared__ float coeff[8];
+    float acc[8];
+    for (int r = 0; r < rank; ++r) acc[r] = 0.0f;
+    for (int j = tid; j < H; j += 256) {
+        const float v = __bfloat162float(row[j]);
+        const float* bj = B + (size_t)j * (size_t)rank;
+        for (int r = 0; r < rank; ++r) acc[r] = fmaf(v, bj[r], acc[r]);
+    }
+    for (int r = 0; r < rank; ++r) smem[r][tid] = acc[r];
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            for (int r = 0; r < rank; ++r) smem[r][tid] += smem[r][tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        for (int r = 0; r < rank; ++r) coeff[r] = smem[r][0] * s_eff[r];
+    }
+    __syncthreads();
+    for (int j = tid; j < H; j += 256) {
+        float v = __bfloat162float(row[j]);
+        const float* bj = B + (size_t)j * (size_t)rank;
+        for (int r = 0; r < rank; ++r) v = fmaf(-coeff[r], bj[r], v);
+        row[j] = __float2bfloat16_rn(v);
+    }
+}
+
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
     bf16* attn_norm = nullptr;
@@ -307,6 +342,9 @@ struct Layer {
     float *f_read = nullptr, *f_write = nullptr, *f_ret = nullptr;
     QLin d_w1, d_w2;
     float* sc_read = nullptr;
+    float* cvec_basis = nullptr;     // [H, cvec_rank] row-major orthonormal basis on GPU0
+    float* cvec_seff = nullptr;      // [cvec_rank] strength * cvec_scale on GPU0
+    int cvec_rank = 0;
     bf16* sc_norm = nullptr;
     bf16* gate = nullptr;
     float* router_bias = nullptr;
@@ -683,6 +721,14 @@ struct Engine {
     std::vector<uint8_t> peer_own1;
     int peer_expert_count = 0;
     double peer_share0 = -1, vram_cap1_gib = 0;
+    std::string cvec_path;
+    float cvec_scale = 1.0f;
+    int cvec_layers_loaded = 0;
+    bool load_cvec(const std::string& path, float scale);
+    void apply_cvec(const Layer& l, bf16* y, int nrows) const {
+        if (!l.cvec_basis || l.cvec_rank <= 0 || nrows <= 0) return;
+        k_cvec_proj_bf16<<<nrows, 256, 0, st>>>(y, l.cvec_basis, l.cvec_seff, H, l.cvec_rank);
+    }
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
@@ -1125,14 +1171,17 @@ struct Engine {
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
-    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
-        if (!w.bf && !w.is_qsub() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
+    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra,
+                    const Layer* cvec_l = nullptr) {
+        const bool has_cv = cvec_l && cvec_l->cvec_basis != nullptr;
+        if (!has_cv && !w.bf && !w.is_qsub() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
             return;
         }
         if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf);
+        if (has_cv) apply_cvec(*cvec_l, ybuf, T);
         if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, false);
         else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, false);
     }
@@ -3084,13 +3133,13 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                     nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
                     if (l.mixer == 1) run_gdp(l, Tc, true);
                     else run_dsa(l.dsa, pos + off, Tc, true);
-                    qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                    qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr, &l);
                 }
                 if (l.ffn == 1) {
                     nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, false, nullptr);
                     qlin(l.d_w1, d_ffn_in, Tc, d_dense_inter);
                     nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
-                    qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                    qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr, &l);
                 }
             }
             continue;
@@ -3108,7 +3157,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
                 if (l.mixer == 1) run_gdp(l, Tc, true);
                 else run_dsa(l.dsa, pos + off, Tc, true);
-                qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr, &l);
             }
         }
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
@@ -3152,9 +3201,11 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             ncx::launch_f32_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, Tc, LAT, EPS, st);
             nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            apply_cvec(l, d_routed_out, Tc);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, false, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
+            apply_cvec(l, d_shared_out, Tc);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, Tc, H, R, st, false);
         }
     }
@@ -4031,14 +4082,16 @@ void Engine::forward(const int* ids, int T) {
         bf16* m_in = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
         if (use_wstep && fuse_ffn_read) {
             qlin(wo, m_in, T, d_mixer);
+            apply_cvec(l, d_mixer, T);
             ncx::launch_wide_step(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET,
                                   l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st);
             ffn_in_ready = true;
         } else if (use_wstep && l.ffn == 0) {
             qlin(wo, m_in, T, d_mixer);
+            apply_cvec(l, d_mixer, T);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
         } else {
-            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr, &l);
         }
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
@@ -4054,6 +4107,7 @@ void Engine::forward(const int* ids, int T) {
         if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
         qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
         qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
+        apply_cvec(l, d_shared_out, T);
         sh_early_done = true;
     };
     static const bool ht_on = std::getenv("NCX_HT") != nullptr;
@@ -4074,6 +4128,7 @@ void Engine::forward(const int* ids, int T) {
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
             bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
         }
+        apply_cvec(l, d_routed_out, T);
     };
     const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
     auto run_layer = [&](Layer& l) {
@@ -4257,9 +4312,10 @@ void Engine::forward(const int* ids, int T) {
             if (use_wstep) {
                 if (fuse_dact) qlin_act(l.d_w2, d_dense_inter, T, d_ffn_out);
                 else qlin(l.d_w2, d_dense_inter, T, d_ffn_out);
+                apply_cvec(l, d_ffn_out, T);
                 pw = {d_ffn_out, nullptr, l.f_write, l.f_ret};
             } else {
-                qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr, &l);
             }
         } else if (l.ffn == 2 && sh_early_done) {
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
@@ -4270,8 +4326,8 @@ void Engine::forward(const int* ids, int T) {
             if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
-            if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
-            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+            if (late_write) { if (!(dbgp & 8)) { qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); apply_cvec(l, d_shared_out, T); } }
+            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out, &l);
             hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
@@ -4281,12 +4337,14 @@ void Engine::forward(const int* ids, int T) {
                 pmark("moe_experts");
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
                 bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                apply_cvec(l, d_routed_out, T);
                 pmark("moe_norm_up");
             }
             if (peer) {
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
                 bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                apply_cvec(l, d_routed_out, T);
                 if (sub_cb && peer_pool) {
                     sub_cb("latent", d_latent, (size_t)T * LAT * 2);
                     sub_cb("zroute", d_zroute, (size_t)T * LAT * 2);
@@ -4420,6 +4478,91 @@ void Engine::logits(int row0, int n) {
 #include "ncx_spec2_cmd.inc"
 #include "ncx_serve.inc"
 #include "ncx_tkbench.inc"
+bool Engine::load_cvec(const std::string& path, float scale) {
+    if (path.empty() || scale == 0.0f) return true;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        std::fprintf(stderr, "[ncx] cvec: cannot open %s\n", path.c_str());
+        return false;
+    }
+    uint64_t hlen = 0;
+    if (std::fread(&hlen, 8, 1, f) != 1 || hlen == 0 || hlen > (16ull << 20)) {
+        std::fprintf(stderr, "[ncx] cvec: invalid safetensors header in %s\n", path.c_str());
+        std::fclose(f);
+        return false;
+    }
+    std::string hdr(hlen, (char)0);
+    if (std::fread(hdr.data(), 1, hlen, f) != hlen) {
+        std::fprintf(stderr, "[ncx] cvec: truncated header in %s\n", path.c_str());
+        std::fclose(f);
+        return false;
+    }
+    ncx::Json root;
+    std::string jerr;
+    if (!ncx::json_parse(hdr.data(), hdr.size(), root, jerr)) {
+        std::fprintf(stderr, "[ncx] cvec: JSON parse error: %s\n", jerr.c_str());
+        std::fclose(f);
+        return false;
+    }
+    const uint64_t data_base = 8ull + hlen;
+    CK(cudaSetDevice(0));
+    int loaded = 0;
+    int first_lid = -1, last_lid = -1, rank_seen = 0;
+    for (Layer& l : L) {
+        const std::string bk = "layers." + std::to_string(l.lid) + ".basis";
+        const std::string sk = "layers." + std::to_string(l.lid) + ".strength";
+        const ncx::Json* bj = root.get(bk);
+        if (!bj) continue;
+        const ncx::Json* sh = bj->get("shape");
+        const ncx::Json* off = bj->get("data_offsets");
+        if (!sh || sh->arr.size() != 2 || !off || off->arr.size() != 2) continue;
+        const int dim = (int)sh->arr[0].i64();
+        const int rk = (int)sh->arr[1].i64();
+        if (dim != H || rk <= 0 || rk > 8) {
+            std::fprintf(stderr, "[ncx] cvec: bad shape [%d,%d] for %s\n", dim, rk, bk.c_str());
+            continue;
+        }
+        const uint64_t b0 = (uint64_t)off->arr[0].i64();
+        const uint64_t b1 = (uint64_t)off->arr[1].i64();
+        if (b1 - b0 != (uint64_t)dim * (uint64_t)rk * 4ull) continue;
+        std::vector<float> h_basis((size_t)dim * (size_t)rk);
+        std::fseek(f, (long)(data_base + b0), SEEK_SET);
+        if (std::fread(h_basis.data(), 4, h_basis.size(), f) != h_basis.size()) {
+            std::fclose(f);
+            return false;
+        }
+        std::vector<float> h_seff((size_t)rk, scale);
+        if (const ncx::Json* sj = root.get(sk)) {
+            const ncx::Json* soff = sj->get("data_offsets");
+            if (soff && soff->arr.size() == 2) {
+                const uint64_t s0 = (uint64_t)soff->arr[0].i64();
+                const uint64_t s1 = (uint64_t)soff->arr[1].i64();
+                if (s1 - s0 == (uint64_t)rk * 4ull) {
+                    std::vector<float> hs((size_t)rk);
+                    std::fseek(f, (long)(data_base + s0), SEEK_SET);
+                    if (std::fread(hs.data(), 4, hs.size(), f) == hs.size()) {
+                        for (int r = 0; r < rk; ++r) h_seff[(size_t)r] = hs[(size_t)r] * scale;
+                    }
+                }
+            }
+        }
+        CK(cudaMalloc(&l.cvec_basis, h_basis.size() * 4));
+        CK(cudaMalloc(&l.cvec_seff, h_seff.size() * 4));
+        l.cvec_rank = rk;
+        CK(cudaMemcpy(l.cvec_basis, h_basis.data(), h_basis.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(l.cvec_seff, h_seff.data(), h_seff.size() * 4, cudaMemcpyHostToDevice));
+        if (first_lid < 0) first_lid = l.lid;
+        last_lid = l.lid;
+        rank_seen = rk;
+        ++loaded;
+    }
+    std::fclose(f);
+    cvec_layers_loaded = loaded;
+    std::fprintf(stderr, "[ncx] cvec loaded: %s (%d layers, lid %d..%d, rank=%d, scale=%.2f, mode=project)\n",
+                 path.c_str(), loaded, first_lid, last_lid, rank_seen, scale);
+    return loaded > 0;
+}
+
 #include "ncx_peer_engine.inc"
 
 // ---------------------------------------------------------------------------------------------
@@ -4602,11 +4745,11 @@ int main(int argc, char** argv) {
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
+    std::string cvec_arg = std::getenv("NCX_CVEC") ? std::getenv("NCX_CVEC") : "";
+    float cvec_scale_arg = std::getenv("NCX_CVEC_SCALE") ? (float)std::atof(std::getenv("NCX_CVEC_SCALE")) : 1.0f;
     bool peer_staged_arg = false;
-#if !defined(STRATA_USE_HIP)
     const char* pool_env = std::getenv("NCX_PEER_POOL");
     bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
-#endif
     for (int i = arg_start; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -4645,12 +4788,12 @@ int main(int argc, char** argv) {
         else if (a == "--no-pred") no_pred_arg = true;
         else if (a == "--peer-device") peer_dev_arg = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_dev_arg = -2;
-#if !defined(STRATA_USE_HIP)
         else if (a == "--peer-pool") peer_pool_arg = true;
-#endif
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+        else if (a == "--cvec") cvec_arg = nx();
+        else if (a == "--cvec-scale") cvec_scale_arg = (float)std::atof(nx().c_str());
     }
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;
@@ -4699,9 +4842,7 @@ int main(int argc, char** argv) {
     e.vram_cap_gib = vram_cap;
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
     e.peer_staged = peer_staged_arg;
-#if !defined(STRATA_USE_HIP)
     e.peer_pool = e.peer_dev >= 0 && peer_pool_arg;
-#endif
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
@@ -4758,6 +4899,9 @@ int main(int argc, char** argv) {
         ctx = ctx_need;
     }
     if (!e.load(model, ctx, tmax)) return 1;
+    if (!cvec_arg.empty() && cvec_scale_arg != 0.0f) {
+        if (!e.load_cvec(cvec_arg, cvec_scale_arg)) return 1;
+    }
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
